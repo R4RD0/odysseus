@@ -336,6 +336,13 @@ def graph_patch(token: str, path: str, payload: dict[str, Any]) -> dict[str, Any
     return r.json() if r.content else {}
 
 
+def graph_delete(token: str, path: str) -> None:
+    with httpx.Client(timeout=30) as client:
+        r = client.delete(GRAPH_BASE + path, headers={"Authorization": f"Bearer {token}"})
+    if r.status_code >= 400:
+        raise GraphMailError(_graph_error(r))
+
+
 def list_messages(account_id: str, folder: str, limit: int, offset: int, filter_: str = "all") -> dict[str, Any]:
     token = access_token_for_account(account_id)
     folder_id = _folder_to_graph(folder)
@@ -425,6 +432,12 @@ def read_message(account_id: str, message_id: str, mark_seen: bool = True) -> di
     body = data.get("body") or {}
     body_html = body.get("content") or ""
     sender = data.get("from", {}).get("emailAddress", {})
+    attachments = []
+    if data.get("hasAttachments"):
+        try:
+            attachments = list_attachments(account_id, message_id)
+        except Exception:
+            attachments = []
     return {
         "uid": data.get("id") or message_id,
         "message_id": data.get("internetMessageId") or data.get("id") or message_id,
@@ -438,23 +451,72 @@ def read_message(account_id: str, message_id: str, mark_seen: bool = True) -> di
         "references": data.get("conversationId") or "",
         "body": _html_to_text(body_html),
         "body_html": body_html,
-        "attachments": [],
+        "attachments": attachments,
     }
 
 
-def send_message(account_id: str, to: str, cc: str, bcc: str, subject: str, body: str) -> None:
+def send_message(account_id: str, to: str, cc: str, bcc: str, subject: str, body: str, attachments: list[tuple[str, str, bytes]] | None = None) -> None:
     token = access_token_for_account(account_id)
-    payload = {
-        "message": {
-            "subject": subject or "",
-            "body": {"contentType": "HTML", "content": _plain_to_html(body or "")},
-            "toRecipients": _recipient_payload(to),
-            "ccRecipients": _recipient_payload(cc),
-            "bccRecipients": _recipient_payload(bcc),
-        },
-        "saveToSentItems": True,
+    message: dict[str, Any] = {
+        "subject": subject or "",
+        "body": {"contentType": "HTML", "content": _plain_to_html(body or "")},
+        "toRecipients": _recipient_payload(to),
+        "ccRecipients": _recipient_payload(cc),
+        "bccRecipients": _recipient_payload(bcc),
     }
-    graph_post(token, "/me/sendMail", payload)
+    if attachments:
+        message["attachments"] = [
+            {
+                "@odata.type": "#microsoft.graph.fileAttachment",
+                "name": name,
+                "contentType": ctype or "application/octet-stream",
+                "contentBytes": base64.b64encode(content).decode("ascii"),
+            }
+            for name, ctype, content in attachments
+        ]
+    graph_post(token, "/me/sendMail", {"message": message, "saveToSentItems": True})
+
+
+def list_attachments(account_id: str, message_id: str) -> list[dict[str, Any]]:
+    token = access_token_for_account(account_id)
+    encoded = _url_id(message_id)
+    data = graph_get(token, f"/me/messages/{encoded}/attachments?$select=id,name,contentType,size,isInline")
+    out = []
+    for idx, a in enumerate(data.get("value", [])):
+        out.append({
+            "index": idx,
+            "filename": a.get("name") or f"attachment_{idx}",
+            "content_type": a.get("contentType") or "application/octet-stream",
+            "size": int(a.get("size") or 0),
+            "is_inline": bool(a.get("isInline")),
+        })
+    return out
+
+
+def get_attachment(account_id: str, message_id: str, index: int) -> tuple[str, str, bytes]:
+    token = access_token_for_account(account_id)
+    encoded = _url_id(message_id)
+    data = graph_get(token, f"/me/messages/{encoded}/attachments?$select=id,name,contentType,size,isInline")
+    items = data.get("value", [])
+    if index < 0 or index >= len(items):
+        raise GraphMailError(f"Attachment index {index} not found")
+    att = items[index]
+    full = graph_get(token, f"/me/messages/{encoded}/attachments/{att['id']}")
+    content = full.get("contentBytes")
+    if content is None:
+        raise GraphMailError("Attachment has no downloadable content")
+    name = att.get("name") or f"attachment_{index}"
+    ctype = att.get("contentType") or "application/octet-stream"
+    return name, ctype, base64.b64decode(content)
+
+
+def delete(account_id: str, message_id: str, permanent: bool = False) -> None:
+    token = access_token_for_account(account_id)
+    encoded = _url_id(message_id)
+    if permanent:
+        graph_delete(token, f"/me/messages/{encoded}")
+    else:
+        graph_post(token, f"/me/messages/{encoded}/move", {"destinationId": "deleteditems"})
 
 
 def mark_read(account_id: str, message_id: str, read: bool = True) -> None:

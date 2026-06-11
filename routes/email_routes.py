@@ -17,6 +17,7 @@ import sqlite3 as _sql3
 import email as email_mod
 import email.header
 import email.utils
+import mimetypes
 import smtplib
 import json
 import re
@@ -1603,6 +1604,14 @@ def setup_email_routes():
     async def list_attachments(uid: str, folder: str = Query("INBOX"), account_id: str | None = Query(None), owner: str = Depends(require_owner)):
         """List attachments for an email."""
         try:
+            cfg = _get_email_config(account_id, owner=owner)
+            if graph_mail.is_graph_account(cfg):
+                attachments = await asyncio.to_thread(graph_mail.list_attachments, cfg.get("account_id") or account_id, uid)
+                return {"attachments": attachments, "uid": uid}
+        except Exception as e:
+            logger.error(f"Microsoft Graph list attachments failed: {e}")
+            return {"attachments": [], "error": "Mail operation failed"}
+        try:
             with _imap(account_id, owner=owner) as conn:
                 conn.select(_q(folder), readonly=True)
                 status, msg_data = _imap_uid_fetch(conn, uid, "(RFC822)")
@@ -1619,6 +1628,19 @@ def setup_email_routes():
     @router.get("/attachment/{uid}/{index}")
     async def download_attachment(uid: str, index: int, folder: str = Query("INBOX"), account_id: str | None = Query(None), owner: str = Depends(require_owner)):
         """Download a specific attachment by email UID and attachment index. Saves to local disk and returns the file."""
+        try:
+            cfg = _get_email_config(account_id, owner=owner)
+            if graph_mail.is_graph_account(cfg):
+                name, ctype, blob = await asyncio.to_thread(graph_mail.get_attachment, cfg.get("account_id") or account_id, uid, index)
+                target_dir = attachment_extract_dir(folder, uid)
+                target_dir.mkdir(parents=True, exist_ok=True)
+                safe_name = re.sub(r"[^\w\s\-.]", "_", name).strip() or f"attachment_{index}"
+                filepath = target_dir / safe_name
+                filepath.write_bytes(blob)
+                return FileResponse(path=str(filepath), filename=filepath.name, media_type=ctype or "application/octet-stream")
+        except Exception as e:
+            logger.error(f"Failed to download attachment {uid}/{index}: {e}")
+            return {"error": "Mail operation failed"}
         try:
             with _imap(account_id, owner=owner) as conn:
                 conn.select(_q(folder), readonly=True)
@@ -1958,6 +1980,11 @@ def setup_email_routes():
     async def delete_email_permanent(uid: str, folder: str = Query("INBOX"), account_id: str | None = Query(None), owner: str = Depends(require_owner)):
         """Permanently delete an email (no Trash)."""
         try:
+            cfg = _get_email_config(account_id, owner=owner)
+            if graph_mail.is_graph_account(cfg):
+                await asyncio.to_thread(graph_mail.delete, cfg.get("account_id") or account_id, uid, True)
+                _invalidate_list_cache(account_id, folder)
+                return {"success": True}
             with _imap(account_id, owner=owner) as conn:
                 conn.select(_q(folder))
                 if not _store_email_flag(conn, uid, "\\Deleted", add=True):
@@ -2366,8 +2393,16 @@ def setup_email_routes():
             return {"success": False, "error": str(e) or "No SMTP-capable email account configured"}
 
         if graph_mail.is_graph_account(cfg):
-            if req.attachments:
-                return {"success": False, "error": "Microsoft Graph attachment sending is not implemented yet."}
+            graph_attachments = []
+            for token in (req.attachments or []):
+                safe_token = Path(token).name
+                path = COMPOSE_UPLOADS_DIR / safe_token
+                if not path.exists():
+                    logger.warning(f"Attachment token not found: {safe_token}")
+                    continue
+                ctype, _enc = mimetypes.guess_type(str(path))
+                original_name = safe_token.split("_", 1)[1] if "_" in safe_token else safe_token
+                graph_attachments.append((original_name, ctype or "application/octet-stream", path.read_bytes()))
             try:
                 await asyncio.to_thread(
                     graph_mail.send_message,
@@ -2377,7 +2412,9 @@ def setup_email_routes():
                     req.bcc or "",
                     req.subject,
                     req.body_html or req.body or "",
+                    graph_attachments or None,
                 )
+                _cleanup_compose_uploads(req.attachments)
                 return {"success": True, "message": "Email sent"}
             except Exception as e:
                 logger.error(f"Microsoft Graph send failed: {e}")
