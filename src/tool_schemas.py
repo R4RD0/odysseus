@@ -1062,16 +1062,51 @@ FUNCTION_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "list_emails",
-            "description": "List emails from an account/folder, newest first. Returns subject, sender, date, UID, and account for each email. Use list_email_accounts first when the user mentions Gmail/work/a custom mailbox. For last/latest/newest email requests, use max_results=1 and unread_only=false.",
+            "description": "List emails from a known account/folder, newest first. Use search_emails for sender/name/topic searches such as 'latest email from Emma' or 'emails about invoices'.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "folder": {"type": "string", "description": "IMAP folder (default: INBOX)"},
                     "max_results": {"type": "integer", "description": "Max emails to return (default: 20)"},
                     "limit": {"type": "integer", "description": "Backward-compatible alias for max_results"},
+                    "page_token": {"type": "string", "description": "Next page token from a previous list_emails result"},
                     "unread_only": {"type": "boolean", "description": "Only show unread emails. Default false; set true only when the user asks for unread emails."},
                     "unresponded_only": {"type": "boolean", "description": "Only show unanswered emails. Default false."},
                     "account": {"type": "string", "description": "Optional account name/email/id from list_email_accounts, e.g. Gmail or user@example.com"},
+                },
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_emails",
+            "description": "Search emails compactly across folders by sender/name/email, subject/body text, and date range. Prefer this over list_emails for 'latest from X', topics, invoices, attachments, or older mail.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Text to search in subject/body/sender, e.g. house purchase or Barclays"},
+                    "name_or_email": {"type": "string", "description": "Sender display name or email address, e.g. Emma"},
+                    "folders": {"type": "array", "items": {"type": "string"}, "description": "Folders to search. Omit with scope=all_folders to search common folders/all mailbox."},
+                    "scope": {"type": "string", "description": "Use all_folders to search more than Inbox."},
+                    "max_results": {"type": "integer", "description": "Max compact results to return"},
+                    "start": {"type": "string", "description": "Start date YYYY-MM-DD"},
+                    "end": {"type": "string", "description": "End date YYYY-MM-DD"},
+                    "page_token": {"type": "string", "description": "Next page token from a previous search_emails result"},
+                    "account": {"type": "string", "description": "Optional account name/email/id from list_email_accounts"},
+                },
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_email_folders",
+            "description": "List folders for an email account so search_emails can target Inbox, Sent Items, Archive, Junk, Deleted Items, or custom folders.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "account": {"type": "string", "description": "Optional account name/email/id from list_email_accounts"},
                 },
             }
         }
@@ -1210,11 +1245,12 @@ def function_call_to_tool_block(name: str, arguments: str) -> Optional[ToolBlock
     if tool_type.startswith("mcp__"):
         content = json.dumps(args) if args else "{}"
         return ToolBlock(tool_type, content)
-    # Email tools are implemented as MCP — route them to email
-    _BUILTIN_EMAIL_TOOLS = {"list_email_accounts", "send_email", "list_emails", "read_email", "reply_to_email",
-                            "archive_email", "delete_email", "mark_email_read", "bulk_email", "download_attachment"}
+    # Email tools are native Odysseus tools backed by /api/email.
+    _BUILTIN_EMAIL_TOOLS = {"list_email_accounts", "send_email", "list_emails", "search_emails",
+                            "list_email_folders", "read_email", "reply_to_email", "archive_email",
+                            "delete_email", "mark_email_read", "bulk_email", "download_attachment"}
     if name in _BUILTIN_EMAIL_TOOLS:
-        return ToolBlock(f"mcp__email__{name}", json.dumps(args) if args else "{}")
+        return ToolBlock(name, json.dumps(args) if args else "{}")
     if tool_type not in TOOL_TAGS:
         logger.warning(f"Unknown function call: {name}")
         return None

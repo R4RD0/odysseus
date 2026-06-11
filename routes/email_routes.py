@@ -54,6 +54,7 @@ from routes.email_helpers import (
     attachment_extract_dir, _email_cache_owner_clause,
 )
 from routes.email_pollers import _start_poller
+from src import microsoft_graph_mail as graph_mail
 
 logger = logging.getLogger(__name__)
 
@@ -262,6 +263,8 @@ def _resolve_send_config(account_id: str | None = None, owner: str = "") -> dict
     owned by the same user.
     """
     cfg = _get_email_config(account_id, owner=owner)
+    if graph_mail.is_graph_account(cfg):
+        return cfg
     if _smtp_ready(cfg):
         return cfg
     if account_id:
@@ -278,7 +281,7 @@ def _resolve_send_config(account_id: str | None = None, owner: str = "") -> dict
                 q = q.filter(or_(_EA.owner == owner, and_(unowned, same_mailbox)))
             for row in q.order_by(_EA.is_default.desc(), _EA.created_at.asc()).all():
                 trial = _get_email_config(account_id=row.id, owner=owner)
-                if _smtp_ready(trial):
+                if graph_mail.is_graph_account(trial) or _smtp_ready(trial):
                     return trial
         finally:
             db.close()
@@ -962,11 +965,140 @@ def setup_email_routes():
                 except Exception:
                     pass
 
+    def _imap_search_quote(value: str) -> str:
+        return '"' + str(value or "").replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+    def _compact_email_result(row: dict, folder: str) -> dict:
+        sender = email.utils.formataddr((row.get("from_name") or "", row.get("from_address") or "")) if row.get("from_address") else (row.get("from_name") or "")
+        return {
+            "uid": row.get("uid") or "",
+            "message_id": row.get("message_id") or "",
+            "from": sender,
+            "from_name": row.get("from_name") or "",
+            "from_address": row.get("from_address") or "",
+            "subject": row.get("subject") or "(no subject)",
+            "received": row.get("date") or "",
+            "folder": folder,
+            "snippet": row.get("snippet") or row.get("cached_summary") or "",
+            "has_attachments": bool(row.get("has_attachments")),
+        }
+
+    def _search_emails_sync(data: dict, account_id: str | None, owner: str) -> dict:
+        query = (data.get("query") or "").strip()
+        sender = (data.get("name_or_email") or data.get("sender") or "").strip()
+        max_results = max(1, min(int(data.get("max_results") or data.get("limit") or 20), 50))
+        page_offset = int(data.get("page_token") or data.get("offset") or 0)
+        start = (data.get("start") or data.get("after") or "").strip()
+        end = (data.get("end") or data.get("before") or "").strip()
+        requested_folders = data.get("folders") or []
+        scope = (data.get("scope") or "").strip().lower()
+        conn = None
+        try:
+            conn = _imap_connect(account_id, owner=owner)
+            if requested_folders:
+                folders = [str(f).strip() for f in requested_folders if str(f).strip()]
+            elif scope in {"all", "all_folders", "mailbox"}:
+                _, names = _list_imap_folders(conn)
+                preferred = {"inbox", "archive", "sent", "sent items", "deleted items", "trash", "junk", "junk email"}
+                folders = [f for f in names if f.lower() in preferred] or names[:20]
+            else:
+                folders = ["INBOX"]
+            criteria = []
+            if sender:
+                criteria.append("FROM " + _imap_search_quote(sender))
+            if query:
+                criteria.append("TEXT " + _imap_search_quote(query))
+            if start:
+                try:
+                    from datetime import datetime as _dt
+                    criteria.append("SINCE " + _imap_search_quote(_dt.fromisoformat(start[:10]).strftime("%d-%b-%Y")))
+                except Exception:
+                    pass
+            if end:
+                try:
+                    from datetime import datetime as _dt, timedelta as _td
+                    before_day = _dt.fromisoformat(end[:10]) + _td(days=1)
+                    criteria.append("BEFORE " + _imap_search_quote(before_day.strftime("%d-%b-%Y")))
+                except Exception:
+                    pass
+            search_expr = "(" + " ".join(criteria or ["ALL"]) + ")"
+            wanted = max_results + page_offset
+            rows = []
+            for folder_name in folders:
+                try:
+                    st, _ = conn.select(_q(folder_name), readonly=True)
+                    if st != "OK":
+                        continue
+                    st, raw = _imap_uid_search(conn, search_expr)
+                    if st != "OK" or not raw or not raw[0]:
+                        continue
+                    uids = list(reversed(raw[0].split()))[: max(wanted * 2, wanted)]
+                    if not uids:
+                        continue
+                    fetch_set = b",".join(uids)
+                    st, msg_data = _imap_uid_fetch(conn, fetch_set, "(UID FLAGS RFC822.HEADER RFC822.SIZE)")
+                    if st != "OK":
+                        continue
+                    seq_re = re.compile(rb'^(\d+)\s+\(')
+                    grouped = []
+                    for part in msg_data or []:
+                        if isinstance(part, tuple):
+                            meta_b = part[0] if isinstance(part[0], (bytes, bytearray)) else str(part[0]).encode()
+                            if seq_re.match(meta_b):
+                                grouped.append((meta_b, part[1]))
+                            elif grouped:
+                                cur_meta, cur_payload = grouped[-1]
+                                grouped[-1] = (cur_meta + b" " + meta_b, cur_payload or part[1])
+                    for meta_b, raw_header in grouped:
+                        uid_num = _uid_from_fetch_meta(meta_b)
+                        if not uid_num or not raw_header:
+                            continue
+                        msg = email_mod.message_from_bytes(raw_header)
+                        subject = _decode_header(msg.get("Subject", "(no subject)"))
+                        sender_raw = _decode_header(msg.get("From", ""))
+                        sender_name, sender_addr = email.utils.parseaddr(sender_raw)
+                        date_str = msg.get("Date", "")
+                        parsed_date = email.utils.parsedate_to_datetime(date_str) if date_str else None
+                        if parsed_date and parsed_date.tzinfo is None:
+                            from datetime import timezone as _tz
+                            parsed_date = parsed_date.replace(tzinfo=_tz.utc)
+                        iso_date = parsed_date.isoformat() if parsed_date else ""
+                        rows.append({
+                            "uid": uid_num,
+                            "message_id": (msg.get("Message-ID", "") or "").strip(),
+                            "subject": subject,
+                            "from_name": sender_name or sender_addr,
+                            "from_address": sender_addr,
+                            "date": iso_date,
+                            "date_epoch": parsed_date.timestamp() if parsed_date else 0,
+                            "folder": folder_name,
+                            "has_attachments": "multipart" in (msg.get("Content-Type", "") or "").lower(),
+                        })
+                except Exception as e:
+                    logger.debug(f"email search skipped folder {folder_name!r}: {e}")
+                    continue
+            rows.sort(key=lambda r: r.get("date_epoch") or 0, reverse=True)
+            page = rows[page_offset:page_offset + max_results]
+            next_token = str(page_offset + max_results) if page_offset + max_results < len(rows) else ""
+            return {
+                "emails": [_compact_email_result(r, r.get("folder") or "") for r in page],
+                "total": len(rows),
+                "nextPageToken": next_token,
+                "folders": folders,
+            }
+        finally:
+            if conn:
+                try:
+                    conn.logout()
+                except Exception:
+                    pass
+
     @router.get("/list")
     async def list_emails(
         folder: str = Query("INBOX"),
         limit: int = Query(50),
         offset: int = Query(0),
+        page_token: str | None = Query(None),
         filter: str = Query("all"),  # all, unread, unanswered
         from_addr: str | None = Query(None, alias="from"),
         account_id: str | None = Query(None),
@@ -979,9 +1111,40 @@ def setup_email_routes():
         _deferred = getattr(_start_poller, '_deferred', None)
         if _deferred:
             await _deferred()
+        if page_token:
+            try:
+                offset = int(page_token)
+            except Exception:
+                offset = 0
         # SECURITY: include `owner` in the cache key so two users with
         # different account scopes don't share a cached list.
         ck = _list_cache_key(account_id, folder, filter, limit, offset, from_addr or "") + (int(bool(has_attachments)), owner)
+        try:
+            cfg = _get_email_config(account_id, owner=owner)
+            if graph_mail.is_graph_account(cfg):
+                result = await _asyncio.to_thread(
+                    graph_mail.list_messages,
+                    cfg.get("account_id") or account_id,
+                    folder,
+                    limit,
+                    offset,
+                    filter,
+                )
+                if from_addr:
+                    needle = from_addr.lower()
+                    result["emails"] = [
+                        e for e in result.get("emails", [])
+                        if needle in (e.get("from_address") or "").lower()
+                        or needle in (e.get("from_name") or "").lower()
+                    ]
+                    result["total"] = len(result["emails"])
+                if has_attachments:
+                    result["emails"] = [e for e in result.get("emails", []) if e.get("has_attachments")]
+                    result["total"] = len(result["emails"])
+                return result
+        except Exception as e:
+            logger.error(f"Microsoft Graph list failed: {e}")
+            return {"emails": [], "total": 0, "error": str(e)[:180] or "Microsoft Graph mail failed"}
         if not cache_bust:
             cached = _list_cache_get(ck)
             if cached is not None:
@@ -992,11 +1155,39 @@ def setup_email_routes():
             bool(has_attachments), owner,
         )
         if result and not result.get("error"):
+            if "nextPageToken" not in result:
+                total = int(result.get("total") or 0)
+                result["nextPageToken"] = str(offset + limit) if offset + limit < total else ""
             if offset == 0 and not from_addr and not has_attachments and filter in ("all", "unread", "unanswered", "undone"):
                 _record_email_received_events(owner, account_id, folder, result.get("emails") or [])
                 _schedule_recent_email_warm(result.get("emails") or [], folder, account_id, owner)
             _list_cache_put(ck, result)
         return result
+
+    @router.post("/search")
+    async def search_emails(data: dict, owner: str = Depends(require_owner)):
+        """Search email compactly by sender/text/date/folders without returning full bodies."""
+        account_id = (data.get("account_id") or "").strip() or None
+        if account_id:
+            _assert_owns_account(account_id, owner)
+        try:
+            cfg = _get_email_config(account_id, owner=owner)
+            if graph_mail.is_graph_account(cfg):
+                return await _asyncio.to_thread(
+                    graph_mail.search_messages,
+                    cfg.get("account_id") or account_id,
+                    data.get("query") or "",
+                    data.get("folders") or None,
+                    int(data.get("max_results") or data.get("limit") or 20),
+                    data.get("start") or data.get("after") or "",
+                    data.get("end") or data.get("before") or "",
+                    data.get("name_or_email") or data.get("sender") or "",
+                    data.get("page_token") or "",
+                )
+            return await _asyncio.to_thread(_search_emails_sync, data, account_id, owner)
+        except Exception as e:
+            logger.error(f"email search failed: {e}")
+            return {"emails": [], "total": 0, "error": str(e)[:180] or "Email search failed"}
 
     @router.post("/{uid}/unflag-spam")
     async def unflag_spam(uid: str, owner: str = Depends(require_owner)):
@@ -1331,6 +1522,18 @@ def setup_email_routes():
         owner: str = Depends(require_owner),
     ):
         """Read email body. Cached for 30m, sync IMAP work runs in a thread."""
+        try:
+            cfg = _get_email_config(account_id, owner=owner)
+            if graph_mail.is_graph_account(cfg):
+                return await _asyncio.to_thread(
+                    graph_mail.read_message,
+                    cfg.get("account_id") or account_id,
+                    uid,
+                    mark_seen,
+                )
+        except Exception as e:
+            logger.error(f"Microsoft Graph read failed: {e}")
+            return {"error": str(e)[:180] or "Microsoft Graph mail failed"}
         ck = _read_cache_key(account_id, folder, uid, owner=owner)
         cached = _read_cache_get(ck)
         if cached is not None:
@@ -1683,6 +1886,10 @@ def setup_email_routes():
     async def mark_unread(uid: str, folder: str = Query("INBOX"), account_id: str | None = Query(None), owner: str = Depends(require_owner)):
         """Mark an email as unread (clear \\Seen flag)."""
         try:
+            cfg = _get_email_config(account_id, owner=owner)
+            if graph_mail.is_graph_account(cfg):
+                await asyncio.to_thread(graph_mail.mark_read, cfg.get("account_id") or account_id, uid, False)
+                return {"success": True}
             with _imap(account_id, owner=owner) as conn:
                 conn.select(_q(folder))
                 if not _store_email_flag(conn, uid, "\\Seen", add=False):
@@ -1697,6 +1904,10 @@ def setup_email_routes():
     async def mark_read(uid: str, folder: str = Query("INBOX"), account_id: str | None = Query(None), owner: str = Depends(require_owner)):
         """Mark an email as read (set \\Seen flag)."""
         try:
+            cfg = _get_email_config(account_id, owner=owner)
+            if graph_mail.is_graph_account(cfg):
+                await asyncio.to_thread(graph_mail.mark_read, cfg.get("account_id") or account_id, uid, True)
+                return {"success": True}
             with _imap(account_id, owner=owner) as conn:
                 conn.select(_q(folder))
                 if not _store_email_flag(conn, uid, "\\Seen", add=True):
@@ -1711,6 +1922,10 @@ def setup_email_routes():
     async def archive_email(uid: str, folder: str = Query("INBOX"), account_id: str | None = Query(None), owner: str = Depends(require_owner)):
         """Move email to Archive folder."""
         try:
+            cfg = _get_email_config(account_id, owner=owner)
+            if graph_mail.is_graph_account(cfg):
+                await asyncio.to_thread(graph_mail.archive, cfg.get("account_id") or account_id, uid)
+                return {"success": True}
             with _imap(account_id, owner=owner) as conn:
                 conn.select(_q(folder))
                 if not _move_email_message(conn, uid, "Archive", role="archive"):
@@ -1725,6 +1940,10 @@ def setup_email_routes():
     async def delete_email(uid: str, folder: str = Query("INBOX"), account_id: str | None = Query(None), owner: str = Depends(require_owner)):
         """Move email to Trash."""
         try:
+            cfg = _get_email_config(account_id, owner=owner)
+            if graph_mail.is_graph_account(cfg):
+                await asyncio.to_thread(graph_mail.move, cfg.get("account_id") or account_id, uid, "deleteditems")
+                return {"success": True}
             with _imap(account_id, owner=owner) as conn:
                 conn.select(_q(folder))
                 if not _move_email_message(conn, uid, "Trash", role="trash"):
@@ -1829,6 +2048,10 @@ def setup_email_routes():
     async def move_email(uid: str, folder: str = Query("INBOX"), dest: str = Query(...), account_id: str | None = Query(None), owner: str = Depends(require_owner)):
         """Move an email to another folder."""
         try:
+            cfg = _get_email_config(account_id, owner=owner)
+            if graph_mail.is_graph_account(cfg):
+                await asyncio.to_thread(graph_mail.move, cfg.get("account_id") or account_id, uid, dest)
+                return {"success": True}
             with _imap(account_id, owner=owner) as conn:
                 conn.select(_q(folder))
                 if not _move_email_message(conn, uid, dest):
@@ -1843,6 +2066,9 @@ def setup_email_routes():
     async def list_folders(account_id: str | None = Query(None), owner: str = Depends(require_owner)):
         """List IMAP folders."""
         try:
+            cfg = _get_email_config(account_id, owner=owner)
+            if graph_mail.is_graph_account(cfg):
+                return {"folders": await asyncio.to_thread(graph_mail.folders, cfg.get("account_id") or account_id)}
             with _imap(account_id, owner=owner) as conn:
                 status, folders = conn.list()
             result = []
@@ -1861,6 +2087,9 @@ def setup_email_routes():
     async def mark_answered(uid: str, folder: str = Query("INBOX"), account_id: str | None = Query(None), owner: str = Depends(require_owner)):
         """Mark an email as answered (set \\Answered flag)."""
         try:
+            cfg = _get_email_config(account_id, owner=owner)
+            if graph_mail.is_graph_account(cfg):
+                return {"success": True}
             with _imap(account_id, owner=owner) as conn:
                 conn.select(_q(folder))
                 if not _store_email_flag(conn, uid, "\\Answered", add=True):
@@ -1874,6 +2103,9 @@ def setup_email_routes():
     async def clear_answered(uid: str, folder: str = Query("INBOX"), account_id: str | None = Query(None), owner: str = Depends(require_owner)):
         """Clear the \\Answered flag from an email."""
         try:
+            cfg = _get_email_config(account_id, owner=owner)
+            if graph_mail.is_graph_account(cfg):
+                return {"success": True}
             with _imap(account_id, owner=owner) as conn:
                 conn.select(_q(folder))
                 if not _store_email_flag(conn, uid, "\\Answered", add=False):
@@ -2132,6 +2364,24 @@ def setup_email_routes():
             cfg = _resolve_send_config(req.account_id, owner=owner)
         except Exception as e:
             return {"success": False, "error": str(e) or "No SMTP-capable email account configured"}
+
+        if graph_mail.is_graph_account(cfg):
+            if req.attachments:
+                return {"success": False, "error": "Microsoft Graph attachment sending is not implemented yet."}
+            try:
+                await asyncio.to_thread(
+                    graph_mail.send_message,
+                    cfg.get("account_id") or req.account_id,
+                    req.to,
+                    req.cc or "",
+                    req.bcc or "",
+                    req.subject,
+                    req.body_html or req.body or "",
+                )
+                return {"success": True, "message": "Email sent"}
+            except Exception as e:
+                logger.error(f"Microsoft Graph send failed: {e}")
+                return {"success": False, "error": str(e)[:180] or "Microsoft Graph send failed"}
 
         # Use 'mixed' if we have attachments, 'alternative' otherwise
         has_attachments = bool(req.attachments)
@@ -2946,6 +3196,8 @@ def setup_email_routes():
                 out.append({
                     "id": r.id,
                     "name": r.name,
+                    "provider": getattr(r, "provider", None) or "imap_smtp",
+                    "graph_connected": bool(getattr(r, "oauth_refresh_token", "") or ""),
                     "is_default": bool(r.is_default),
                     "enabled": bool(r.enabled),
                     "imap_host": r.imap_host or "",
@@ -2978,6 +3230,7 @@ def setup_email_routes():
             row = EmailAccount(
                 id=_uuid.uuid4().hex,
                 name=name,
+                provider=(data.get("provider") or "imap_smtp").strip(),
                 is_default=bool(data.get("is_default", False)),
                 enabled=bool(data.get("enabled", True)),
                 imap_host=(data.get("imap_host") or "").strip(),
@@ -3028,6 +3281,8 @@ def setup_email_routes():
             for key in ("name", "imap_host", "imap_user", "smtp_host", "smtp_user", "from_address"):
                 if key in data:
                     setattr(row, key, (data[key] or "").strip())
+            if "provider" in data:
+                row.provider = (data.get("provider") or "imap_smtp").strip()
             for key in ("imap_port", "smtp_port"):
                 if data.get(key) not in (None, ""):
                     setattr(row, key, int(data[key]))
@@ -3047,6 +3302,104 @@ def setup_email_routes():
             return {"ok": True, "id": row.id}
         finally:
             db.close()
+
+    @router.post("/accounts/microsoft/start")
+    async def start_microsoft_account(data: dict, owner: str = Depends(require_user)):
+        """Create/update a Microsoft Graph account and start device-code OAuth."""
+        from core.database import SessionLocal, EmailAccount
+        import uuid as _uuid
+
+        if not graph_mail.client_id():
+            info = graph_mail.setup_info()
+            info["setup_required"] = True
+            return {"ok": False, "error": "Microsoft Graph is not configured.", **info}
+
+        name = (data.get("name") or "Microsoft Exchange").strip()
+        account_id = (data.get("account_id") or "").strip()
+        db = SessionLocal()
+        try:
+            row = db.get(EmailAccount, account_id) if account_id else None
+            if row is not None:
+                _assert_owns_account(row.id, owner)
+            if row is None:
+                row = EmailAccount(
+                    id=_uuid.uuid4().hex,
+                    owner=owner,
+                    name=name,
+                    provider="microsoft_graph",
+                    enabled=True,
+                    is_default=False,
+                )
+                scope_q = db.query(EmailAccount)
+                if owner:
+                    scope_q = scope_q.filter(EmailAccount.owner == owner)
+                if scope_q.count() == 0 or bool(data.get("is_default", False)):
+                    scope_q.update({EmailAccount.is_default: False})
+                    row.is_default = True
+                db.add(row)
+            else:
+                row.name = name
+                row.provider = "microsoft_graph"
+                row.enabled = True
+            db.commit()
+            flow = graph_mail.start_device_flow()
+            return {"ok": True, "account_id": row.id, **flow}
+        except graph_mail.GraphMailError as e:
+            return {"ok": False, "error": str(e)}
+        finally:
+            db.close()
+
+    @router.get("/accounts/microsoft/setup")
+    async def microsoft_setup_info(owner: str = Depends(require_user)):
+        return {"ok": True, **graph_mail.setup_info()}
+
+    @router.post("/accounts/microsoft/config")
+    async def save_microsoft_config(data: dict, request: Request, owner: str = Depends(require_user)):
+        from core.middleware import require_admin
+
+        require_admin(request)
+        try:
+            info = graph_mail.save_local_config(
+                data.get("client_id") or "",
+                data.get("tenant") or "",
+            )
+            return {"ok": True, **info}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    @router.post("/accounts/microsoft/complete")
+    async def complete_microsoft_account(data: dict, owner: str = Depends(require_user)):
+        account_id = (data.get("account_id") or "").strip()
+        device_code = (data.get("device_code") or "").strip()
+        if not account_id or not device_code:
+            return {"ok": False, "error": "account_id and device_code required"}
+        _assert_owns_account(account_id, owner)
+        try:
+            token_data = graph_mail.complete_device_flow(device_code)
+            if token_data.get("pending"):
+                return {
+                    "ok": False,
+                    "pending": True,
+                    "error": token_data.get("error"),
+                    "message": token_data.get("error_description") or "Microsoft has not completed the sign-in yet.",
+                }
+            profile = graph_mail.hydrate_account_from_tokens(account_id, token_data)
+            from core.database import SessionLocal, EmailAccount
+            db = SessionLocal()
+            try:
+                row = db.get(EmailAccount, account_id)
+                if row:
+                    row.from_address = profile.get("address") or row.from_address
+                    row.imap_user = profile.get("address") or row.imap_user
+                    row.smtp_user = profile.get("address") or row.smtp_user
+                    if row.name in ("Microsoft Exchange", "Outlook / Office 365"):
+                        row.name = profile.get("display_name") or row.name
+                    db.commit()
+            finally:
+                db.close()
+            return {"ok": True, "account_id": account_id, **profile}
+        except graph_mail.GraphMailError as e:
+            return {"ok": False, "error": str(e)}
 
     @router.delete("/accounts/{account_id}")
     async def delete_email_account(account_id: str, owner: str = Depends(require_user)):
@@ -3109,6 +3462,12 @@ def setup_email_routes():
                 row = db.get(EmailAccount, acc_id)
                 if not row:
                     return {"ok": False, "imap": {"ok": False, "error": "Account not found"}}
+                if graph_mail.is_graph_account(row):
+                    try:
+                        graph_mail.access_token_for_account(row.id)
+                        return {"ok": True, "graph": {"ok": True}}
+                    except Exception as e:
+                        return {"ok": False, "graph": {"ok": False, "error": str(e)[:180]}}
                 saved_body = {
                     "imap_host": row.imap_host or "",
                     "imap_port": row.imap_port or 993,

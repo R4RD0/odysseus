@@ -458,6 +458,10 @@ async def execute_tool_block(
         do_manage_mcp, do_manage_webhooks, do_manage_tokens,
         do_manage_settings, do_manage_notes,
         do_manage_calendar,
+        do_list_email_accounts, do_list_emails, do_search_emails,
+        do_list_email_folders, do_read_email, do_send_email,
+        do_reply_to_email, do_bulk_email, do_archive_email, do_delete_email,
+        do_mark_email_read,
         do_download_model, do_serve_model, do_list_served_models, do_stop_served_model,
         do_tail_serve_output,
         do_list_downloads, do_cancel_download, do_search_hf_models, do_list_cached_models,
@@ -698,6 +702,39 @@ async def execute_tool_block(
     elif tool == "manage_calendar":
         desc = "manage_calendar"
         result = await do_manage_calendar(content, owner=owner)
+    elif tool == "list_email_accounts":
+        desc = "list_email_accounts"
+        result = await do_list_email_accounts(content, owner=owner)
+    elif tool == "list_emails":
+        desc = "list_emails"
+        result = await do_list_emails(content, owner=owner)
+    elif tool == "search_emails":
+        desc = "search_emails"
+        result = await do_search_emails(content, owner=owner)
+    elif tool == "list_email_folders":
+        desc = "list_email_folders"
+        result = await do_list_email_folders(content, owner=owner)
+    elif tool == "read_email":
+        desc = "read_email"
+        result = await do_read_email(content, owner=owner)
+    elif tool == "send_email":
+        desc = "send_email"
+        result = await do_send_email(content, owner=owner)
+    elif tool == "reply_to_email":
+        desc = "reply_to_email"
+        result = await do_reply_to_email(content, owner=owner)
+    elif tool == "bulk_email":
+        desc = "bulk_email"
+        result = await do_bulk_email(content, owner=owner)
+    elif tool == "archive_email":
+        desc = "archive_email"
+        result = await do_archive_email(content, owner=owner)
+    elif tool == "delete_email":
+        desc = "delete_email"
+        result = await do_delete_email(content, owner=owner)
+    elif tool == "mark_email_read":
+        desc = "mark_email_read"
+        result = await do_mark_email_read(content, owner=owner)
     elif tool == "download_model":
         desc = "download_model"
         result = await do_download_model(content, owner=owner)

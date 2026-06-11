@@ -321,6 +321,13 @@ def email_health(accounts: List[Dict[str, Any]],
 
     def _check(_i: int, acc: Dict[str, Any]) -> Dict[str, Any]:
         name = _label(acc)
+        if (acc.get("provider") or "") == "microsoft_graph":
+            try:
+                from src.microsoft_graph_mail import access_token_for_account
+                access_token_for_account(acc.get("account_id"))
+                return {"name": name, "ok": True, "error": None}
+            except Exception as e:
+                return {"name": name, "ok": False, "error": _classify_error(e)}
         if not (acc.get("imap_host") or ""):
             return {"name": name, "ok": False, "error": "no_host"}
         try:

@@ -325,6 +325,12 @@ class EmailAccount(TimestampMixin, Base):
 
     from_address   = Column(String, default="")
 
+    # OAuth / provider-backed accounts (for example Microsoft Graph).
+    provider             = Column(String, default="imap_smtp")
+    oauth_refresh_token  = Column(String, default="")
+    oauth_access_token   = Column(String, default="")
+    oauth_expires_at     = Column(Integer, default=0)
+
     __table_args__ = (
         Index('ix_email_accounts_owner_default', 'owner', 'is_default'),
     )
@@ -1668,6 +1674,7 @@ def init_db():
     _migrate_add_calendar_origin()
     _migrate_add_calendar_account_id()
     _migrate_chat_messages_fts()
+    _migrate_add_email_provider_columns()
     _migrate_encrypt_email_passwords()
     _migrate_encrypt_signatures()
     _migrate_encrypt_endpoint_keys()
@@ -1791,6 +1798,38 @@ def _migrate_add_email_smtp_security():
         conn.close()
     except Exception as e:
         logging.getLogger(__name__).warning(f"smtp_security migration skipped: {e}")
+
+
+def _migrate_add_email_provider_columns():
+    """Add provider/OAuth columns for Graph-backed mail accounts."""
+    import sqlite3
+    db_path = DATABASE_URL.replace("sqlite:///", "")
+    if not os.path.exists(db_path):
+        return
+    try:
+        conn = sqlite3.connect(db_path)
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(email_accounts)").fetchall()]
+        if not columns:
+            conn.close()
+            return
+        additions = {
+            "provider": "TEXT DEFAULT 'imap_smtp'",
+            "oauth_refresh_token": "TEXT DEFAULT ''",
+            "oauth_access_token": "TEXT DEFAULT ''",
+            "oauth_expires_at": "INTEGER DEFAULT 0",
+        }
+        changed = False
+        for name, ddl in additions.items():
+            if name not in columns:
+                conn.execute(f"ALTER TABLE email_accounts ADD COLUMN {name} {ddl}")
+                changed = True
+        if changed:
+            conn.execute("UPDATE email_accounts SET provider = 'imap_smtp' WHERE provider IS NULL OR provider = ''")
+            conn.commit()
+            logging.getLogger(__name__).info("Migrated: added provider/OAuth columns to email_accounts")
+        conn.close()
+    except Exception as e:
+        logging.getLogger(__name__).warning(f"email provider migration skipped: {e}")
 
 
 def _migrate_encrypt_endpoint_keys():

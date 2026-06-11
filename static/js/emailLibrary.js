@@ -1525,6 +1525,49 @@ function _crossFolderCandidates() {
   return Array.from(new Set(candidates.filter(Boolean)));
 }
 
+function _parseEmailSearchInput(raw) {
+  const text = String(raw || '').trim();
+  const field = text.match(/^(?:from|sender)\s*:\s*(.+)$/i);
+  if (field) {
+    return { query: '', name_or_email: field[1].trim() };
+  }
+  return { query: text, name_or_email: '' };
+}
+
+function _normalizeSearchEmail(em, fallbackFolder = '') {
+  const folder = em._folder || em.folder || fallbackFolder || state._libFolder || 'INBOX';
+  return {
+    ...em,
+    date: em.date || em.received || em.receivedDateTime || '',
+    is_read: em.is_read ?? em.seen ?? true,
+    _folder: folder,
+  };
+}
+
+async function _structuredEmailSearch(raw, opts = {}) {
+  const parsed = _parseEmailSearchInput(raw);
+  const body = {
+    query: parsed.query,
+    name_or_email: opts.name_or_email || parsed.name_or_email || '',
+    max_results: opts.maxResults || opts.max_results || 50,
+    scope: opts.scope || 'all_folders',
+  };
+  if (Array.isArray(opts.folders) && opts.folders.length) body.folders = opts.folders;
+  if (state._libAccountId) body.account_id = state._libAccountId;
+  const res = await fetch(`${API_BASE}/api/email/search`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok || data.error) throw new Error(data.error || `Search failed (${res.status})`);
+  const fallbackFolder = Array.isArray(opts.folders) && opts.folders.length === 1 ? opts.folders[0] : '';
+  return {
+    ...data,
+    emails: (data.emails || []).map(em => _normalizeSearchEmail(em, fallbackFolder)),
+  };
+}
+
 async function _doSearch() {
   const seq = ++_libSearchSeq;
   const q = state._libSearch.trim();
@@ -1547,9 +1590,7 @@ async function _doSearch() {
   const folderAtStart = state._libFolder || 'INBOX';
 
   try {
-    const accountQS = accountAtStart ? `&account_id=${encodeURIComponent(accountAtStart)}` : '';
-    const res = await fetch(`${API_BASE}/api/email/search?folder=${encodeURIComponent(folderAtStart)}${accountQS}&q=${encodeURIComponent(q)}&limit=100`);
-    const data = await res.json();
+    const data = await _structuredEmailSearch(q, { maxResults: 100, scope: 'all_folders' });
     sp.destroy();
     if (
       seq !== _libSearchSeq ||
@@ -3249,15 +3290,11 @@ async function _toggleFromSenderPanel(reader, data, btn) {
     const loading = panel.querySelector('.from-sender-loading');
     loading.appendChild(sp.element);
 
-    const params = new URLSearchParams({
-      q: fromAddr,
-      folder: state._libFolder || 'INBOX',
-      limit: '25',
+    const j = await _structuredEmailSearch(`from:${fromAddr}`, {
+      folders: [state._libFolder || 'INBOX'],
+      maxResults: 25,
+      scope: '',
     });
-    const acct = _acct();
-    const acctSuffix = acct ? acct.replace(/^&?/, '&') : '';
-    const res = await fetch(`${API_BASE}/api/email/search?${params.toString()}${acctSuffix}`);
-    const j = await res.json();
     let raw = Array.isArray(j.emails) ? j.emails : [];
     const target = fromAddr.toLowerCase();
     raw = raw.filter(e => String(e.from_address || '').toLowerCase() === target);
@@ -3343,18 +3380,10 @@ async function _toggleFromSenderPanel(reader, data, btn) {
     // _applyToggles inside panel._setResults.
     const runSearch = async (q) => {
       const myToken = ++searchToken;
-      const folders = _crossFolderCandidates();
-      const acct = _acct();
-      const acctSuffix = acct ? acct.replace(/^&?/, '&') : '';
       try {
-        const results = await Promise.all(folders.map(async (f) => {
-          const params = new URLSearchParams({ q, folder: f, limit: '15' });
-          const res = await fetch(`${API_BASE}/api/email/search?${params.toString()}${acctSuffix}`);
-          const j = await res.json();
-          return (j.emails || []).map(em => ({ ...em, _folder: f }));
-        }));
+        const data = await _structuredEmailSearch(q, { maxResults: 50, scope: 'all_folders' });
         if (myToken !== searchToken) return;
-        let merged = [].concat(...results);
+        let merged = data.emails || [];
         merged.sort((a, b) => {
           const da = a.date ? Date.parse(a.date) : 0;
           const db = b.date ? Date.parse(b.date) : 0;

@@ -2668,7 +2668,8 @@ async function initEmailAccountsSettings() {
   }
 
   function renderRow(a) {
-    const imap = a.imap_host ? `${a.imap_host}:${a.imap_port}` : '<no IMAP>';
+    const isGraph = a.provider === 'microsoft_graph';
+    const imap = isGraph ? (a.graph_connected ? 'Microsoft Graph connected' : 'Microsoft Graph not connected') : (a.imap_host ? `${a.imap_host}:${a.imap_port}` : '<no IMAP>');
     const badge = a.is_default
       ? '<span style="font-size:9px;text-transform:uppercase;letter-spacing:0.5px;padding:1px 6px;border-radius:3px;background:color-mix(in srgb, var(--accent,#50fa7b) 15%, transparent);color:var(--accent,#50fa7b)">Default</span>'
       : (a.enabled ? '' : '<span style="font-size:9px;text-transform:uppercase;letter-spacing:0.5px;padding:1px 6px;border-radius:3px;opacity:0.4">Disabled</span>');
@@ -2743,6 +2744,11 @@ async function initEmailAccountsSettings() {
       <div class="settings-col">
         <div class="settings-row"><label class="settings-label">Provider${_hint('Pick a known provider to auto-fill the IMAP and SMTP host/port. Choose Custom to type your own.')}</label><select id="eaf-provider" class="settings-select"><option value="">Custom…</option>${_providerOptions}</select></div>
         <div id="eaf-provider-note" style="display:none;font-size:11px;line-height:1.5;padding:8px 10px;margin:2px 0 4px;border:1px solid color-mix(in srgb, var(--fg) 15%, transparent);border-left:3px solid var(--accent, var(--red));border-radius:4px;background:color-mix(in srgb, var(--fg) 4%, transparent);"></div>
+        <div id="eaf-ms-connect" style="display:none;border:1px solid var(--border);border-radius:4px;padding:8px;margin:2px 0 4px;">
+          <div style="font-size:12px;opacity:0.75;margin-bottom:6px;">Connect Exchange Online / Outlook with Microsoft Graph OAuth.</div>
+          <button class="admin-btn-add" id="eaf-ms-start" style="font-size:11px;">Connect Microsoft</button>
+          <div id="eaf-ms-flow" style="display:none;margin-top:8px;font-size:12px;line-height:1.5;"></div>
+        </div>
         <div class="settings-row"><label class="settings-label">Name${_hint('Optional label for this account (e.g. “Work” or “Personal”). Leave blank to use the email address.')}</label><input id="eaf-name" class="settings-input" placeholder="(optional — leave blank to use email)" value="${esc(a.name || '')}"></div>
         <div class="settings-row"><label class="settings-label">Email${_hint('Your email address. Used as the From: header on outgoing mail and as the display label when Name is blank.')}</label><input id="eaf-from" class="settings-input" placeholder="you@example.com" value="${esc(a.from_address || '')}"></div>
         <div style="font-size:11px;font-weight:600;opacity:0.6;margin:6px 0 2px">IMAP (Receiving)</div>
@@ -2774,8 +2780,8 @@ async function initEmailAccountsSettings() {
 
     const eafProviderNotes = {
       outlook: {
-        title: 'Outlook / Office 365 needs OAuth',
-        body: 'Microsoft disables normal password login for IMAP/SMTP in most Outlook and Microsoft 365 accounts. Odysseus does not support Microsoft OAuth/Graph mail yet, so this preset is only a placeholder for future support.',
+        title: 'Outlook / Office 365 uses Microsoft Graph',
+        body: 'Use Connect Microsoft below. IMAP/SMTP password login is disabled for most Exchange Online mailboxes.',
       },
     };
     const eafNoteEl = el('eaf-provider-note');
@@ -2786,10 +2792,14 @@ async function initEmailAccountsSettings() {
           eafNoteEl.style.display = 'none';
           eafNoteEl.innerHTML = '';
         }
+        const msConnect = el('eaf-ms-connect');
+        if (msConnect) msConnect.style.display = 'none';
         return;
       }
       eafNoteEl.style.display = '';
       eafNoteEl.innerHTML = `<div style="font-weight:600;margin-bottom:3px;">${esc(n.title)}</div><div style="opacity:0.8;">${esc(n.body)}</div>`;
+      const msConnect = el('eaf-ms-connect');
+      if (msConnect) msConnect.style.display = key === 'outlook' ? '' : 'none';
     };
 
     // Provider preset → autofill host/port/STARTTLS for both halves.
@@ -2805,6 +2815,167 @@ async function initEmailAccountsSettings() {
       el('eaf-smtp-security').value = p.smtp.security || ((parseInt(p.smtp.port || 465) === 587) ? 'starttls' : 'ssl');
     });
     el('eaf-smtp-security').value = _smtpSecurity(a);
+    if (a.provider === 'microsoft_graph') {
+      el('eaf-provider').value = 'outlook';
+      _renderEafProviderNote('outlook');
+    }
+
+    el('eaf-ms-start')?.addEventListener('click', async () => {
+      const msg = el('eaf-ms-flow');
+      msg.style.display = '';
+      msg.innerHTML = 'Starting Microsoft sign-in...';
+      const copyText = async (text) => {
+        try {
+          await navigator.clipboard.writeText(text);
+          return true;
+        } catch (_) {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          let ok = false;
+          try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+          ta.remove();
+          return ok;
+        }
+      };
+      const renderMicrosoftSetup = (d) => {
+        const manifest = JSON.stringify(d.manifest || {}, null, 2);
+        const scopes = (d.scopes || []).join(' ');
+        const steps = (d.steps && d.steps.length ? d.steps : [
+          'Open Microsoft Entra admin center and go to App registrations.',
+          'Click New registration.',
+          'Name the app. The name is optional and can be anything; Odysseus Mail is only an example.',
+          'Choose Single tenant only for supported account types.',
+          'For Redirect URI, choose Mobile and desktop applications, then paste the native client redirect URI.',
+          'Open API permissions, add delegated Microsoft Graph permissions, then grant tenant admin consent.',
+          'Copy the Application (client) ID and Directory (tenant) ID back into Odysseus.',
+        ]);
+        const troubleshooting = (d.troubleshooting && d.troubleshooting.length ? d.troubleshooting : [
+          'AADSTS7000218 means the app is still configured as a Web/confidential client. Do not create a client secret for Odysseus.',
+          'In Entra, open the app registration, then Authentication.',
+          'Add or select Mobile and desktop applications.',
+          `Use redirect URI ${d.redirect_uri || 'https://login.microsoftonline.com/common/oauth2/nativeclient'}.`,
+          'Under Advanced settings, set Allow public client flows to Yes.',
+          'Save, then run Connect Microsoft again.',
+        ]);
+        msg.style.color = '';
+        msg.innerHTML = `
+          <div style="font-weight:600;font-size:13px;margin-bottom:4px;">Set Up Microsoft Connector</div>
+          <div style="opacity:0.75;margin-bottom:6px;">Create one Microsoft app registration, then paste its Client ID and Directory tenant ID here. These are not passwords or secrets.</div>
+          <div style="border:1px solid color-mix(in srgb, var(--red) 35%, var(--border));border-radius:4px;padding:6px;margin-bottom:8px;background:color-mix(in srgb, var(--red) 8%, transparent);">${esc(d.admin_note || 'Exchange / Microsoft 365 is for tenant-managed work or advanced setups. Personal outlook.com accounts should use the Outlook IMAP option instead.')}</div>
+          <details style="margin-bottom:8px;font-size:inherit;border-radius:4px;">
+            <summary style="cursor:pointer;font-weight:600;font-size:inherit;">How to create the app registration</summary>
+            <ol style="margin:6px 0 8px 18px;padding:0;line-height:1.45;font-size:inherit;">
+              ${steps.map(step => `<li>${esc(step)}</li>`).join('')}
+            </ol>
+            <div style="display:grid;grid-template-columns:115px 1fr;gap:3px 8px;padding:0;font-size:inherit;">
+              <div style="opacity:0.6">Account type</div><div><code>${esc(d.account_type || 'Single tenant')}</code></div>
+              <div style="opacity:0.6">Platform</div><div><code>${esc(d.platform || 'Mobile and desktop applications')}</code></div>
+              <div style="opacity:0.6">App name</div><div><code>${esc(d.app_name || 'Odysseus Mail')}</code></div>
+              <div style="opacity:0.6">Redirect URI</div><div><code>${esc(d.redirect_uri || 'https://login.microsoftonline.com/common/oauth2/nativeclient')}</code></div>
+              <div style="opacity:0.6">Permissions</div><div><code>${esc(d.permission_type || 'Delegated permissions')}</code></div>
+              <div style="opacity:0.6">Secret/cert</div><div><code>${d.secret_required ? 'Required' : 'Not required'}</code></div>
+            </div>
+          </details>
+          <details style="margin-bottom:8px;font-size:inherit;border-radius:4px;">
+            <summary style="cursor:pointer;font-weight:600;font-size:inherit;">If Microsoft asks for a client secret</summary>
+            <ul style="margin:6px 0 0 18px;padding:0;line-height:1.45;font-size:inherit;">
+              ${troubleshooting.map(step => `<li>${esc(step)}</li>`).join('')}
+            </ul>
+          </details>
+          <details style="margin-bottom:8px;font-size:inherit;border-radius:4px;">
+            <summary style="cursor:pointer;font-weight:600;font-size:inherit;">Advanced links and copy helpers</summary>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;padding:0;font-size:inherit;">
+              <a class="admin-btn-sm" href="${esc(d.portal_url || '#')}" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;gap:5px;text-decoration:none;line-height:1;">Open Entra</a>
+              <a class="admin-btn-sm" href="${esc(d.quickstart_url || '#')}" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;gap:5px;text-decoration:none;line-height:1;opacity:0.75;">Microsoft guide</a>
+              <button class="admin-btn-sm" id="eaf-ms-copy-manifest">Copy Manifest</button>
+              <button class="admin-btn-sm" id="eaf-ms-copy-scopes">Copy Scopes</button>
+            </div>
+          </details>
+          <div class="settings-row"><label class="settings-label">Client ID</label><input id="eaf-ms-client-id" class="settings-input" placeholder="Application (client) ID"></div>
+          <div class="settings-row"><label class="settings-label">Tenant ID</label><input id="eaf-ms-tenant" class="settings-input" value="${esc(d.tenant || '')}" placeholder="Directory (tenant) ID, not common"></div>
+          <div style="display:flex;align-items:center;gap:8px;margin-top:8px;">
+            <button class="admin-btn-add" id="eaf-ms-save-config" style="font-size:11px;">Save and Continue</button>
+            <span id="eaf-ms-setup-msg" style="font-size:12px;"></span>
+          </div>
+          <textarea id="eaf-ms-manifest" style="position:absolute;left:-9999px;top:auto;width:1px;height:1px;">${esc(manifest)}</textarea>
+        `;
+        el('eaf-ms-copy-manifest')?.addEventListener('click', async () => {
+          await copyText(manifest);
+          el('eaf-ms-setup-msg').textContent = 'Manifest copied';
+        });
+        el('eaf-ms-copy-scopes')?.addEventListener('click', async () => {
+          await copyText(scopes);
+          el('eaf-ms-setup-msg').textContent = 'Scopes copied';
+        });
+        el('eaf-ms-save-config')?.addEventListener('click', async () => {
+          const status = el('eaf-ms-setup-msg');
+          status.textContent = 'Saving...';
+          status.style.color = '';
+          const rr = await fetch('/api/email/accounts/microsoft/config', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              client_id: el('eaf-ms-client-id').value.trim(),
+              tenant: el('eaf-ms-tenant').value.trim(),
+            }),
+          });
+          const saved = await rr.json();
+          if (!saved.ok) {
+            status.textContent = saved.error || 'Save failed';
+            status.style.color = 'var(--red)';
+            return;
+          }
+          status.textContent = 'Saved. Starting sign-in...';
+          el('eaf-ms-start').click();
+        });
+      };
+      try {
+        const r = await fetch('/api/email/accounts/microsoft/start', {
+          method: 'POST', credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            account_id: isEdit ? a.id : undefined,
+            name: el('eaf-name').value.trim() || 'Microsoft Exchange',
+            is_default: !isEdit,
+          }),
+        });
+        const d = await r.json();
+        if (d.setup_required) {
+          renderMicrosoftSetup(d);
+          return;
+        }
+        if (!d.ok) throw new Error(d.error || 'Microsoft sign-in failed');
+        const openUrl = d.verification_uri_complete || d.verification_uri;
+        msg.innerHTML = `
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">Code: <code style="font-size:13px;font-weight:700;">${esc(d.user_code || '')}</code><button class="admin-btn-sm" id="eaf-ms-copy-code">Copy code</button></div>
+          <div style="margin-top:5px;"><a class="admin-btn-sm" href="${esc(openUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;gap:5px;text-decoration:none;line-height:1;">Open Microsoft sign-in</a></div>
+          <button class="admin-btn-add" id="eaf-ms-complete" style="font-size:11px;margin-top:6px;">I signed in</button>
+          <span id="eaf-ms-complete-msg" style="margin-left:8px;"></span>
+        `;
+        el('eaf-ms-copy-code')?.addEventListener('click', async () => {
+          await copyText(d.user_code || '');
+          const status = el('eaf-ms-complete-msg');
+          if (status) status.textContent = 'Code copied';
+        });
+        el('eaf-ms-complete').addEventListener('click', async () => {
+          const status = el('eaf-ms-complete-msg');
+          await completeMicrosoftMailSignIn({
+            accountId: d.account_id,
+            deviceCode: d.device_code,
+            statusEl: status,
+            buttonEl: el('eaf-ms-complete'),
+            onConnected: async () => {
+              renderList();
+            },
+          });
+        });
+      } catch (e) {
+        msg.textContent = e.message;
+        msg.style.color = 'var(--red)';
+      }
+    });
 
     // "Same as IMAP" toggle — hide the SMTP creds rows when on. The save
     // handler copies the IMAP user/password into SMTP at submit time.
@@ -2819,7 +2990,13 @@ async function initEmailAccountsSettings() {
 
     el('eaf-cancel').addEventListener('click', () => { formEl.style.display = 'none'; });
     el('eaf-save').addEventListener('click', async () => {
+      if (el('eaf-provider').value === 'outlook' && a.provider !== 'microsoft_graph') {
+        el('eaf-msg').textContent = 'Use Connect Microsoft for Outlook / Office 365';
+        el('eaf-msg').style.color = 'var(--red)';
+        return;
+      }
       const body = {
+        provider: (el('eaf-provider').value === 'outlook') ? 'microsoft_graph' : 'imap_smtp',
         name: el('eaf-name').value.trim(),
         from_address: el('eaf-from').value.trim(),
         imap_host: el('eaf-imap-host').value.trim(),
@@ -2872,6 +3049,78 @@ async function initEmailAccountsSettings() {
 
   addBtn.addEventListener('click', () => showForm(null));
   await renderList();
+}
+
+function friendlyMicrosoftMailError(message) {
+  const text = String(message || '');
+  if (/AADSTS7000218|client_assertion|client_secret/i.test(text)) {
+    return 'Microsoft says this app requires a client secret. For Odysseus, fix the app registration instead: Entra app registration > Authentication > add/select Mobile and desktop applications > use redirect URI https://login.microsoftonline.com/common/oauth2/nativeclient > set Allow public client flows to Yes. Do not add a client secret.';
+  }
+  return text || 'Microsoft connect failed';
+}
+
+async function completeMicrosoftMailSignIn({ accountId, deviceCode, statusEl, buttonEl, onConnected }) {
+  const originalText = buttonEl ? buttonEl.textContent : '';
+  const resetButton = () => {
+    if (buttonEl) {
+      buttonEl.disabled = false;
+      buttonEl.textContent = originalText || 'I signed in';
+    }
+  };
+  if (buttonEl) {
+    buttonEl.disabled = true;
+    buttonEl.textContent = 'Checking Microsoft...';
+  }
+  if (statusEl) {
+    statusEl.style.color = '';
+    statusEl.textContent = 'Checking Microsoft sign-in...';
+  }
+  const maxAttempts = 12;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      if (statusEl) statusEl.textContent = `Checking Microsoft sign-in (${attempt}/${maxAttempts})...`;
+      const rr = await fetch('/api/email/accounts/microsoft/complete', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ account_id: accountId, device_code: deviceCode }),
+      });
+      const done = await rr.json();
+      if (done.ok) {
+        if (statusEl) {
+          const who = done.address || done.display_name || 'mailbox';
+          statusEl.textContent = `Connected: ${who}`;
+          statusEl.style.color = 'var(--green,#50fa7b)';
+        }
+        if (buttonEl) buttonEl.textContent = 'Connected';
+        if (onConnected) await onConnected(done);
+        return true;
+      }
+      if (done.pending) {
+        if (statusEl) {
+          statusEl.textContent = attempt < maxAttempts
+            ? 'Microsoft still has not returned the token. Keep this window open...'
+            : 'Still waiting. Make sure the Microsoft sign-in tab says the device login completed, then click again.';
+          statusEl.style.color = attempt < maxAttempts ? '' : 'var(--red)';
+        }
+        if (attempt < maxAttempts) {
+          await new Promise(resolve => setTimeout(resolve, 5000));
+          continue;
+        }
+        resetButton();
+        return false;
+      }
+      throw new Error(friendlyMicrosoftMailError(done.error || done.message || 'Microsoft connect failed'));
+    } catch (e) {
+      if (statusEl) {
+        statusEl.textContent = friendlyMicrosoftMailError(e.message);
+        statusEl.style.color = 'var(--red)';
+      }
+      resetButton();
+      return false;
+    }
+  }
+  resetButton();
+  return false;
 }
 
 async function initEmailSettings() {
@@ -3245,6 +3494,7 @@ const INTG_TYPES = {
   contacts: { label: 'Contacts', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>' },
   carddav: { label: 'CardDAV', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>' },
   email:   { label: 'Email',   icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>' },
+  exchange:{ label: 'Exchange',icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/><path d="M7 15h10"/><path d="M7 18h6"/></svg>' },
   mcp:     { label: 'MCP',     icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>' },
   codex:   { label: 'Codex',   icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M22.282 9.821a5.985 5.985 0 0 0-.516-4.91 6.046 6.046 0 0 0-6.51-2.9A6.065 6.065 0 0 0 10.696.453a6.023 6.023 0 0 0-5.75 4.172 6.061 6.061 0 0 0-3.946 2.945 6.024 6.024 0 0 0 .742 7.099 5.98 5.98 0 0 0 .516 4.911 6.046 6.046 0 0 0 6.51 2.9A5.996 5.996 0 0 0 13.26 23.547a6.023 6.023 0 0 0 5.75-4.172 6.061 6.061 0 0 0 3.946-2.945 6.024 6.024 0 0 0-.674-6.609zM13.26 21.047a4.508 4.508 0 0 1-2.886-1.041l.143-.082 4.793-2.769a.777.777 0 0 0 .391-.676V10.34l2.026 1.17a.072.072 0 0 1 .039.061v5.596a4.532 4.532 0 0 1-4.506 4.48zM3.968 17.64a4.473 4.473 0 0 1-.537-3.018l.143.086 4.793 2.769a.79.79 0 0 0 .782 0l5.852-3.379v2.34a.072.072 0 0 1-.029.062l-4.845 2.796a4.532 4.532 0 0 1-6.159-1.656zM2.804 7.922a4.49 4.49 0 0 1 2.348-1.973V11.6a.778.778 0 0 0 .391.676l5.852 3.378-2.026 1.17a.072.072 0 0 1-.068 0L4.456 14.03a4.532 4.532 0 0 1-1.652-6.108zm16.423 3.823L13.375 8.367l2.026-1.17a.072.072 0 0 1 .068 0l4.845 2.796a4.525 4.525 0 0 1-.7 8.08V12.42a.778.778 0 0 0-.387-.676zm2.015-3.025l-.143-.086-4.793-2.769a.79.79 0 0 0-.782 0L9.672 9.243V6.903a.072.072 0 0 1 .029-.062l4.845-2.796a4.525 4.525 0 0 1 6.696 4.675zM8.598 12.66L6.57 11.49a.072.072 0 0 1-.039-.061V5.833a4.525 4.525 0 0 1 7.413-3.48l-.143.082-4.793 2.769a.777.777 0 0 0-.391.676l-.019 6.78zm1.1-2.379l2.607-1.505 2.607 1.505v3.01l-2.607 1.505-2.607-1.505z"/></svg>' },
   claude:  { label: 'Claude',  icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M17.3041 3.541h-3.6718l6.696 16.918H24Zm-10.6082 0L0 20.459h3.7442l1.3693-3.5527h7.0052l1.3693 3.5528h3.7442L10.5363 3.5409Zm-.3712 10.2232 2.2914-5.9456 2.2914 5.9456Z"/></svg>' },
@@ -3320,6 +3570,8 @@ async function initUnifiedIntegrations() {
   const addBtn = el('unified-intg-add-btn');
   if (!listEl) return;
   let integrationNotice = '';
+  let exchangeHealthTimer = null;
+  const exchangeHealth = new Map();
 
   function _openEmailSettings() {
     open('email');
@@ -3371,8 +3623,19 @@ async function initUnifiedIntegrations() {
     // Email — one entry per EmailAccount row
     for (const acc of (emailAccountsRes.accounts || [])) {
       const label = acc.name + (acc.is_default ? ' (default)' : '');
-      const detail = [acc.from_address || acc.imap_user, acc.imap_host].filter(Boolean).join(' — ');
-      items.push({ type: 'email', id: acc.id, name: label, detail, enabled: acc.enabled !== false, data: acc });
+      const isExchange = acc.provider === 'microsoft_graph';
+      const health = isExchange ? exchangeHealth.get(acc.id) : null;
+      const graphStatus = health?.state === 'ok'
+        ? 'Microsoft Graph operational'
+        : health?.state === 'checking'
+          ? 'Checking Microsoft Graph...'
+          : health?.state === 'error'
+            ? 'Microsoft Graph issue'
+            : acc.graph_connected ? 'Microsoft Graph connected' : 'Microsoft Graph not connected';
+      const detail = isExchange
+        ? [acc.from_address || acc.imap_user, graphStatus].filter(Boolean).join(' — ')
+        : [acc.from_address || acc.imap_user, acc.imap_host].filter(Boolean).join(' — ');
+      items.push({ type: isExchange ? 'exchange' : 'email', id: acc.id, name: label, detail, enabled: acc.enabled !== false, data: acc });
     }
     // MCP servers
     const mcpList = Array.isArray(mcpRes) ? mcpRes : (mcpRes.servers || []);
@@ -3400,12 +3663,20 @@ async function initUnifiedIntegrations() {
 
   function renderCard(item) {
     const t = INTG_TYPES[item.type] || INTG_TYPES.api;
-    // Static enabled/disabled indicator — same dot every integration
-    // type gets. (The clickable glow-on-test variant for email was
-    // removed earlier; this matches the API/CalDAV/MCP pattern.)
-    const statusDot = item.enabled
-      ? '<span style="width:8px;height:8px;border-radius:50%;background:var(--color-success,#50fa7b);flex-shrink:0;--notif-glow:var(--color-success,#50fa7b);animation:cookbook-notif-pulse 2s ease-in-out infinite;" title="Active"></span>'
-      : '<span style="width:8px;height:8px;border-radius:50%;background:var(--fg);opacity:0.3;flex-shrink:0" title="Disabled"></span>';
+    const health = item.type === 'exchange' ? exchangeHealth.get(item.id) : null;
+    const dotBase = 'width:8px;height:8px;border-radius:50%;flex-shrink:0;';
+    let statusDot = `<span style="${dotBase}background:var(--fg);opacity:0.3" title="Disabled"></span>`;
+    if (item.enabled && item.type === 'exchange') {
+      if (health?.state === 'ok') {
+        statusDot = `<span style="${dotBase}background:var(--color-success,#50fa7b);--notif-glow:var(--color-success,#50fa7b);animation:cookbook-notif-pulse 2s ease-in-out infinite;" title="${esc(health.message || 'Microsoft Graph operational')}"></span>`;
+      } else if (health?.state === 'error') {
+        statusDot = `<span style="${dotBase}background:var(--red);box-shadow:0 0 0 2px color-mix(in srgb, var(--red) 20%, transparent);" title="${esc(health.message || 'Microsoft Graph issue')}"></span>`;
+      } else {
+        statusDot = `<span style="${dotBase}background:#f5c542;--notif-glow:#f5c542;animation:cookbook-notif-pulse 2s ease-in-out infinite;" title="${esc(health?.message || 'Checking Microsoft Graph connection')}"></span>`;
+      }
+    } else if (item.enabled) {
+      statusDot = `<span style="${dotBase}background:var(--color-success,#50fa7b);--notif-glow:var(--color-success,#50fa7b);animation:cookbook-notif-pulse 2s ease-in-out infinite;" title="Active"></span>`;
+    }
     return `<div class="intg-card" data-intg-id="${item.id}" data-intg-type="${item.type}" style="display:flex;align-items:center;gap:10px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:color-mix(in srgb, var(--fg) 3%, transparent);margin-bottom:6px;cursor:pointer;transition:all 0.15s;" title="Click to edit">
       <span style="opacity:0.6;flex-shrink:0">${t.icon}</span>
       <div style="flex:1;min-width:0">
@@ -3421,6 +3692,7 @@ async function initUnifiedIntegrations() {
 
   async function renderList() {
     const items = await fetchAll();
+    const exchangeIds = items.filter(item => item.type === 'exchange' && item.enabled).map(item => item.id).filter(Boolean);
     const noticeHtml = integrationNotice ? `
       <div class="intg-followup-note" style="display:flex;align-items:center;gap:8px;padding:8px 10px;margin-bottom:8px;border:1px solid color-mix(in srgb, var(--accent, var(--red)) 35%, transparent);border-left:3px solid var(--accent, var(--red));border-radius:5px;background:color-mix(in srgb, var(--accent, var(--red)) 8%, transparent);font-size:11px;">
         <span style="flex:1;line-height:1.35">${integrationNotice}</span>
@@ -3431,6 +3703,11 @@ async function initUnifiedIntegrations() {
     } else {
       listEl.innerHTML = noticeHtml + items.map(renderCard).join('');
     }
+    wireIntegrationList();
+    scheduleExchangeHealth(exchangeIds);
+  }
+
+  function wireIntegrationList() {
     listEl.querySelector('.intg-open-email-settings')?.addEventListener('click', (e) => {
       e.stopPropagation();
       _openEmailSettings();
@@ -3464,7 +3741,7 @@ async function initUnifiedIntegrations() {
           else if (type === 'carddav') {
             await fetch('/api/contacts/config', { method: 'PUT', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ carddav_url: '', carddav_username: '', carddav_password: '' }) });
           }
-          else if (type === 'email') await fetch(`/api/email/accounts/${id}`, { method: 'DELETE', credentials: 'same-origin' });
+          else if (type === 'email' || type === 'exchange') await fetch(`/api/email/accounts/${id}`, { method: 'DELETE', credentials: 'same-origin' });
           else if (type === 'mcp') await fetch(`/api/mcp/servers/${id}`, { method: 'DELETE', credentials: 'same-origin' });
           else if (type === 'codex' || type === 'claude') await fetch(`/api/tokens/${id}`, { method: 'DELETE', credentials: 'same-origin' });
           else if (type === 'vault') await fetch('/api/vault/logout', { method: 'POST', credentials: 'same-origin' });
@@ -3476,12 +3753,69 @@ async function initUnifiedIntegrations() {
     });
   }
 
+  function scheduleExchangeHealth(accountIds) {
+    if (exchangeHealthTimer) {
+      clearInterval(exchangeHealthTimer);
+      exchangeHealthTimer = null;
+    }
+    if (!accountIds.length) return;
+    checkExchangeHealth(accountIds);
+    exchangeHealthTimer = setInterval(() => {
+      if (!document.body.contains(listEl)) {
+        clearInterval(exchangeHealthTimer);
+        exchangeHealthTimer = null;
+        return;
+      }
+      checkExchangeHealth(accountIds);
+    }, 60000);
+  }
+
+  async function checkExchangeHealth(accountIds) {
+    let changed = false;
+    for (const accountId of accountIds) {
+      const current = exchangeHealth.get(accountId);
+      if (!current || current.state !== 'ok') {
+        exchangeHealth.set(accountId, { state: 'checking', message: 'Checking Microsoft Graph connection' });
+        changed = true;
+      }
+      try {
+        const r = await fetch('/api/email/accounts/test', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ account_id: accountId }),
+        });
+        const d = await r.json();
+        if (d.ok || d.graph?.ok) {
+          exchangeHealth.set(accountId, { state: 'ok', message: 'Microsoft Graph operational' });
+        } else {
+          exchangeHealth.set(accountId, { state: 'error', message: d.graph?.error || d.error || 'Microsoft Graph check failed' });
+        }
+        changed = true;
+      } catch (e) {
+        exchangeHealth.set(accountId, { state: 'error', message: e.message || 'Microsoft Graph check failed' });
+        changed = true;
+      }
+    }
+    if (changed && document.body.contains(listEl)) {
+      const items = await fetchAll();
+      const noticeHtml = integrationNotice ? `
+        <div class="intg-followup-note" style="display:flex;align-items:center;gap:8px;padding:8px 10px;margin-bottom:8px;border:1px solid color-mix(in srgb, var(--accent, var(--red)) 35%, transparent);border-left:3px solid var(--accent, var(--red));border-radius:5px;background:color-mix(in srgb, var(--accent, var(--red)) 8%, transparent);font-size:11px;">
+          <span style="flex:1;line-height:1.35">${integrationNotice}</span>
+          <button type="button" class="admin-btn-sm intg-open-email-settings" style="white-space:nowrap;">Email settings</button>
+        </div>` : '';
+      listEl.innerHTML = noticeHtml + (items.length ? items.map(renderCard).join('') : '<div style="padding:12px;opacity:0.5;font-size:12px;text-align:center">No integrations configured</div>');
+      wireIntegrationList();
+    }
+  }
+
   function showForm(type, editId) {
     formEl.style.display = '';
     if (type === 'api') showApiForm(editId);
     else if (type === 'caldav') showCalDavForm(editId);
     else if (type === 'contacts' || type === 'carddav') showCardDavForm();
     else if (type === 'email') showEmailForm(editId);
+    else if (type === 'exchange') showExchangeForm(editId);
     else if (type === 'mcp') showMcpForm(editId);
     else if (type === 'codex') showAgentForm('codex', editId);
     else if (type === 'claude') showAgentForm('claude', editId);
@@ -4153,10 +4487,10 @@ async function initUnifiedIntegrations() {
         url: 'https://login.yahoo.com/account/security/app-passwords',
       },
       outlook: {
-        title: 'Outlook / Office 365 needs OAuth',
-        body: 'Microsoft disables normal password login for IMAP/SMTP in most Outlook and Microsoft 365 accounts. Odysseus does not support Microsoft OAuth/Graph mail yet, so this preset is only a placeholder for future support.',
+        title: 'Outlook / Office 365 uses Microsoft Graph',
+        body: 'Microsoft disables normal password login for IMAP/SMTP in most Outlook and Microsoft 365 accounts. This connector is configured from the Email Accounts panel with a guided OAuth setup.',
         url: 'https://learn.microsoft.com/exchange/clients-and-mobile-in-exchange-online/disable-basic-authentication-in-exchange-online',
-        linkLabel: 'Read Microsoft note',
+        linkLabel: 'Microsoft note',
       },
     };
     const noteEl = el('uf-email-provider-note');
@@ -4213,6 +4547,7 @@ async function initUnifiedIntegrations() {
         <div style="font-weight:600;margin-bottom:3px;">${esc(n.title)}</div>
         <div style="opacity:0.8;margin-bottom:6px;">${esc(n.body)}</div>
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          ${key === 'outlook' ? '<button type="button" class="admin-btn-sm" id="uf-open-email-accounts" style="background:var(--red);border-color:var(--red);color:#fff;">Open Guided Setup</button>' : ''}
           <a href="${esc(n.url)}" target="_blank" rel="noopener noreferrer" class="admin-btn-sm" style="background:var(--red);border-color:var(--red);color:#fff;text-decoration:none;display:inline-flex;align-items:center;gap:5px;font-weight:600;">
             <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
             ${esc(n.linkLabel || 'Generate App Password')}
@@ -4222,6 +4557,9 @@ async function initUnifiedIntegrations() {
             Copy link
           </button>
         </div>`;
+      el('uf-open-email-accounts')?.addEventListener('click', () => {
+        showExchangeForm('new');
+      });
     };
 
     // Custom dropdown wire-up — the native <select> stays in the DOM as the
@@ -4485,6 +4823,205 @@ async function initUnifiedIntegrations() {
         saveBtn.disabled = false;
         saveIcoEl.innerHTML = prevIco;
         saveLblEl.textContent = prevLbl;
+      }
+    });
+  }
+
+  async function showExchangeForm(editId) {
+    const isEdit = editId && editId !== 'new';
+    let existing = null;
+    if (isEdit) {
+      try {
+        const r = await fetch('/api/email/accounts', { credentials: 'same-origin' });
+        const d = await r.json();
+        existing = (d.accounts || []).find(a => a.id === editId) || null;
+      } catch (_) {}
+    }
+    const copyText = async (text) => {
+      const value = String(text || '');
+      if (!value) return false;
+      if (navigator.clipboard && window.isSecureContext) {
+        try { await navigator.clipboard.writeText(value); return true; } catch (_) {}
+      }
+      const ta = document.createElement('textarea');
+      ta.value = value;
+      ta.setAttribute('readonly', 'readonly');
+      ta.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;z-index:-1;';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+      ta.remove();
+      return ok;
+    };
+    formEl.innerHTML = `
+      <div class="admin-card" style="margin-top:8px">
+        <h2 style="font-size:13px;display:flex;align-items:center;gap:6px;">${INTG_TYPES.exchange.icon}<span>Exchange / Microsoft 365</span></h2>
+        <div class="settings-col">
+          <div id="uf-exchange-setup" style="font-size:12px;line-height:1.45;border:1px solid var(--border);border-radius:4px;padding:8px;background:color-mix(in srgb, var(--fg) 3%, transparent);">Loading Microsoft setup...</div>
+          <div class="settings-row"><label class="settings-label">Name</label><input id="uf-exchange-name" class="settings-input" value="${esc(existing?.name || 'Microsoft Exchange')}"></div>
+          <div class="settings-row"><label class="settings-label">Client ID</label><input id="uf-exchange-client-id" class="settings-input" placeholder="Application (client) ID"></div>
+          <div class="settings-row"><label class="settings-label">Tenant ID</label><input id="uf-exchange-tenant" class="settings-input" placeholder="Directory (tenant) ID, not common"></div>
+          <div class="settings-row" style="margin-top:4px">
+            <button class="admin-btn-sm" id="uf-exchange-save-config">Save Client ID</button>
+            <button class="admin-btn-sm" id="uf-exchange-connect" style="background:var(--red);border-color:var(--red);color:#fff;">Connect Microsoft</button>
+            <button class="admin-btn-sm" id="uf-exchange-cancel" style="opacity:0.7">Cancel</button>
+            <span id="uf-exchange-msg" style="font-size:12px"></span>
+          </div>
+          <div id="uf-exchange-oauth" style="display:none;font-size:12px;line-height:1.5;border:1px solid var(--border);border-radius:4px;padding:8px;margin-top:4px;"></div>
+        </div>
+      </div>`;
+
+    const renderSetup = (setup) => {
+      const manifest = JSON.stringify(setup.manifest || {}, null, 2);
+      const scopes = (setup.scopes || []).join(' ');
+      const steps = (setup.steps && setup.steps.length ? setup.steps : [
+        'Open Microsoft Entra admin center and go to App registrations.',
+        'Click New registration.',
+        'Name the app. The name is optional and can be anything; Odysseus Mail is only an example.',
+        'Choose Single tenant only for supported account types.',
+        'For Redirect URI, choose Mobile and desktop applications, then paste the native client redirect URI.',
+        'Open API permissions, add delegated Microsoft Graph permissions, then grant tenant admin consent.',
+        'Copy the Application (client) ID and Directory (tenant) ID back into Odysseus.',
+      ]);
+      const troubleshooting = (setup.troubleshooting && setup.troubleshooting.length ? setup.troubleshooting : [
+        'AADSTS7000218 means the app is still configured as a Web/confidential client. Do not create a client secret for Odysseus.',
+        'In Entra, open the app registration, then Authentication.',
+        'Add or select Mobile and desktop applications.',
+        `Use redirect URI ${setup.redirect_uri || 'https://login.microsoftonline.com/common/oauth2/nativeclient'}.`,
+        'Under Advanced settings, set Allow public client flows to Yes.',
+        'Save, then run Connect Microsoft again.',
+      ]);
+      el('uf-exchange-setup').innerHTML = `
+        <div style="font-weight:600;font-size:13px;margin-bottom:4px;">Microsoft App Registration</div>
+        <div style="border:1px solid color-mix(in srgb, var(--red) 35%, var(--border));border-radius:4px;padding:6px;margin-bottom:8px;background:color-mix(in srgb, var(--red) 8%, transparent);">${esc(setup.admin_note || 'Exchange / Microsoft 365 is for tenant-managed work or advanced setups. Personal outlook.com accounts should use the Outlook IMAP option instead.')}</div>
+        <details style="margin-bottom:8px;font-size:inherit;border-radius:4px;">
+          <summary style="cursor:pointer;font-weight:600;font-size:inherit;">How to create the app registration</summary>
+          <ol style="margin:6px 0 8px 18px;padding:0;line-height:1.45;font-size:inherit;">
+            ${steps.map(s => `<li>${esc(s)}</li>`).join('')}
+          </ol>
+          <div style="display:grid;grid-template-columns:110px 1fr;gap:3px 8px;padding:0;font-size:inherit;">
+            <div style="opacity:0.6">Account type</div><div><code>${esc(setup.account_type || 'Single tenant')}</code></div>
+            <div style="opacity:0.6">Platform</div><div><code>${esc(setup.platform || 'Mobile and desktop applications')}</code></div>
+            <div style="opacity:0.6">App name</div><div><code>${esc(setup.app_name || 'Odysseus Mail')}</code></div>
+            <div style="opacity:0.6">Redirect URI</div><div><code>${esc(setup.redirect_uri || 'https://login.microsoftonline.com/common/oauth2/nativeclient')}</code></div>
+            <div style="opacity:0.6">Permissions</div><div><code>${esc(setup.permission_type || 'Delegated permissions')}</code></div>
+            <div style="opacity:0.6">Scopes</div><div><code>${esc(scopes)}</code></div>
+            <div style="opacity:0.6">Secret/cert</div><div><code>${setup.secret_required ? 'Required' : 'Not required'}</code></div>
+          </div>
+        </details>
+        <details style="margin-bottom:8px;font-size:inherit;border-radius:4px;">
+          <summary style="cursor:pointer;font-weight:600;font-size:inherit;">If Microsoft asks for a client secret</summary>
+          <ul style="margin:6px 0 0 18px;padding:0;line-height:1.45;font-size:inherit;">
+            ${troubleshooting.map(s => `<li>${esc(s)}</li>`).join('')}
+          </ul>
+        </details>
+        <details style="font-size:inherit;border-radius:4px;">
+          <summary style="cursor:pointer;font-weight:600;font-size:inherit;">Advanced links and copy helpers</summary>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;padding:0;font-size:inherit;">
+            <a class="admin-btn-sm" href="${esc(setup.portal_url || '#')}" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;gap:5px;text-decoration:none;line-height:1;">Open Entra</a>
+            <a class="admin-btn-sm" href="${esc(setup.quickstart_url || '#')}" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;gap:5px;text-decoration:none;line-height:1;opacity:0.75;">Microsoft guide</a>
+            <button class="admin-btn-sm" id="uf-exchange-copy-manifest">Copy manifest</button>
+            <button class="admin-btn-sm" id="uf-exchange-copy-scopes">Copy scopes</button>
+          </div>
+        </details>`;
+      if (setup.client_id) el('uf-exchange-client-id').value = setup.client_id;
+      if (setup.tenant) el('uf-exchange-tenant').value = setup.tenant;
+      el('uf-exchange-copy-manifest')?.addEventListener('click', async () => {
+        await copyText(manifest);
+        el('uf-exchange-msg').textContent = 'Manifest copied';
+      });
+      el('uf-exchange-copy-scopes')?.addEventListener('click', async () => {
+        await copyText(scopes);
+        el('uf-exchange-msg').textContent = 'Scopes copied';
+      });
+    };
+
+    try {
+      const r = await fetch('/api/email/accounts/microsoft/setup', { credentials: 'same-origin' });
+      renderSetup(await r.json());
+    } catch (_) {
+      el('uf-exchange-setup').textContent = 'Failed to load Microsoft setup.';
+    }
+
+    el('uf-exchange-cancel').addEventListener('click', () => { formEl.style.display = 'none'; });
+    el('uf-exchange-save-config').addEventListener('click', async () => {
+      const msg = el('uf-exchange-msg');
+      msg.textContent = 'Saving...';
+      msg.style.color = '';
+      try {
+        const r = await fetch('/api/email/accounts/microsoft/config', {
+          method: 'POST', credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            client_id: el('uf-exchange-client-id').value.trim(),
+            tenant: el('uf-exchange-tenant').value.trim(),
+          }),
+        });
+        const d = await r.json();
+        if (!d.ok) throw new Error(d.error || 'Save failed');
+        renderSetup(d);
+        msg.textContent = 'Saved';
+        msg.style.color = 'var(--green,#50fa7b)';
+      } catch (e) {
+        msg.textContent = e.message;
+        msg.style.color = 'var(--red)';
+      }
+    });
+    el('uf-exchange-connect').addEventListener('click', async () => {
+      const msg = el('uf-exchange-msg');
+      const panel = el('uf-exchange-oauth');
+      msg.textContent = 'Starting sign-in...';
+      msg.style.color = '';
+      panel.style.display = 'none';
+      try {
+        const r = await fetch('/api/email/accounts/microsoft/start', {
+          method: 'POST', credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            account_id: existing?.id,
+            name: el('uf-exchange-name').value.trim() || 'Microsoft Exchange',
+            is_default: true,
+          }),
+        });
+        const d = await r.json();
+        if (d.setup_required) {
+          renderSetup(d);
+          throw new Error('Save the Client ID first, then connect.');
+        }
+        if (!d.ok) throw new Error(d.error || 'Microsoft sign-in failed');
+        const openUrl = d.verification_uri_complete || d.verification_uri;
+        panel.style.display = '';
+        panel.innerHTML = `
+          <div style="font-weight:600;margin-bottom:4px;">Microsoft Sign-In</div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">Code: <code style="font-size:13px;font-weight:700;">${esc(d.user_code || '')}</code><button class="admin-btn-sm" id="uf-exchange-copy-code">Copy code</button></div>
+          <div style="margin:5px 0;"><a class="admin-btn-sm" href="${esc(openUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;gap:5px;text-decoration:none;line-height:1;background:var(--red);border-color:var(--red);color:#fff;">Open Microsoft sign-in</a></div>
+          <button class="admin-btn-sm" id="uf-exchange-complete">I signed in</button>
+          <span id="uf-exchange-complete-msg" style="margin-left:8px;"></span>`;
+        msg.textContent = '';
+        el('uf-exchange-copy-code')?.addEventListener('click', async () => {
+          await copyText(d.user_code || '');
+          const status = el('uf-exchange-complete-msg');
+          if (status) status.textContent = 'Code copied';
+        });
+        el('uf-exchange-complete').addEventListener('click', async () => {
+          const status = el('uf-exchange-complete-msg');
+          await completeMicrosoftMailSignIn({
+            accountId: d.account_id,
+            deviceCode: d.device_code,
+            statusEl: status,
+            buttonEl: el('uf-exchange-complete'),
+            onConnected: async () => {
+              integrationNotice = 'Exchange account connected.';
+              await renderList();
+              notifyIntegrationsChanged();
+            },
+          });
+        });
+      } catch (e) {
+        msg.textContent = e.message;
+        msg.style.color = 'var(--red)';
       }
     });
   }
@@ -5144,6 +5681,7 @@ async function initUnifiedIntegrations() {
         ['codex', 'Codex Agent'],
         ['carddav', 'Contacts (CardDAV)'],
         ['contacts', 'Contacts Import'],
+        ['exchange', 'Exchange / Microsoft 365'],
         ['email', 'Email (IMAP/SMTP)'],
         ['mcp', 'MCP Tool Server'],
       ];

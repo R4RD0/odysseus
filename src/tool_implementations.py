@@ -1907,6 +1907,367 @@ def _internal_headers(owner: Optional[str] = None) -> Dict[str, str]:
     return headers
 
 
+async def _email_accounts(owner: Optional[str] = None) -> List[Dict[str, Any]]:
+    import httpx
+
+    async with httpx.AsyncClient(timeout=15) as client:
+        resp = await client.get(f"{_INTERNAL_BASE}/api/email/accounts", headers=_internal_headers(owner=owner))
+    resp.raise_for_status()
+    data = resp.json()
+    return list(data.get("accounts") or [])
+
+
+async def _resolve_email_account_id(account: str | None, owner: Optional[str] = None) -> str | None:
+    value = (account or "").strip()
+    if not value:
+        return None
+    accounts = await _email_accounts(owner=owner)
+    needle = value.lower()
+    for acc in accounts:
+        fields = [
+            acc.get("id"),
+            acc.get("name"),
+            acc.get("from_address"),
+            acc.get("imap_user"),
+            "exchange" if acc.get("provider") == "microsoft_graph" else "",
+            "microsoft 365" if acc.get("provider") == "microsoft_graph" else "",
+        ]
+        if any(str(field or "").strip().lower() == needle for field in fields):
+            return acc.get("id")
+    for acc in accounts:
+        name = str(acc.get("name") or "").lower()
+        address = str(acc.get("from_address") or acc.get("imap_user") or "").lower()
+        if needle and (needle in name or needle in address):
+            return acc.get("id")
+    return value
+
+
+async def _email_api(method: str, path: str, *, owner: Optional[str] = None, body: Any = None, params: Dict[str, Any] | None = None) -> Dict[str, Any]:
+    import httpx
+
+    headers = {**_internal_headers(owner=owner), "Content-Type": "application/json"}
+    async with httpx.AsyncClient(timeout=60) as client:
+        resp = await client.request(method, f"{_INTERNAL_BASE}{path}", headers=headers, json=body, params=params)
+    try:
+        data = resp.json()
+    except Exception:
+        data = {"response": resp.text}
+    if resp.status_code >= 400:
+        return {"error": data.get("detail") or data.get("error") or f"{method} {path} -> HTTP {resp.status_code}", "exit_code": 1}
+    if isinstance(data, dict):
+        data.setdefault("exit_code", 0)
+        return data
+    return {"response": data, "exit_code": 0}
+
+
+async def do_list_email_accounts(content: str = "", owner: Optional[str] = None) -> Dict:
+    try:
+        accounts = await _email_accounts(owner=owner)
+        if not accounts:
+            return {"response": "No email accounts configured.", "accounts": [], "exit_code": 0}
+        lines = []
+        safe_accounts = []
+        for acc in accounts:
+            provider = "Exchange / Microsoft Graph" if acc.get("provider") == "microsoft_graph" else "IMAP/SMTP"
+            address = acc.get("from_address") or acc.get("imap_user") or ""
+            connected = "connected" if (acc.get("provider") != "microsoft_graph" or acc.get("graph_connected")) else "not connected"
+            default = " default" if acc.get("is_default") else ""
+            lines.append(f"- {acc.get('name') or address or acc.get('id')} [{provider}, {connected}{default}] id={acc.get('id')}")
+            safe_accounts.append({
+                "id": acc.get("id"),
+                "name": acc.get("name"),
+                "address": address,
+                "provider": acc.get("provider"),
+                "default": bool(acc.get("is_default")),
+                "connected": connected,
+            })
+        return {"response": "\n".join(lines), "accounts": safe_accounts, "exit_code": 0}
+    except Exception as e:
+        return {"error": f"Failed to list email accounts: {e}", "exit_code": 1}
+
+
+async def do_list_emails(content: str, owner: Optional[str] = None) -> Dict:
+    try:
+        args = _parse_tool_args(content)
+    except ValueError:
+        return {"error": "Invalid JSON arguments", "exit_code": 1}
+    try:
+        limit = int(args.get("max_results") or args.get("limit") or 20)
+    except Exception:
+        limit = 20
+    filter_name = "all"
+    if args.get("unread_only"):
+        filter_name = "unread"
+    elif args.get("unresponded_only"):
+        filter_name = "unanswered"
+    account_id = await _resolve_email_account_id(args.get("account"), owner=owner)
+    params = {
+        "folder": args.get("folder") or "INBOX",
+        "limit": max(1, min(limit, 50)),
+        "offset": max(0, int(args.get("offset") or 0)),
+        "filter": filter_name,
+    }
+    if args.get("page_token"):
+        params["page_token"] = args.get("page_token")
+    if account_id:
+        params["account_id"] = account_id
+    result = await _email_api("GET", "/api/email/list", owner=owner, params=params)
+    if result.get("exit_code") == 1:
+        return result
+    emails = result.get("emails") or []
+    lines = [f"{len(emails)} email(s) in {params['folder']}:"]
+    for msg in emails:
+        sender = msg.get("from_name") or msg.get("from_address") or "unknown"
+        subject = msg.get("subject") or "(no subject)"
+        date = msg.get("date") or msg.get("receivedDateTime") or ""
+        uid = msg.get("uid") or msg.get("id") or ""
+        unread = " unread" if not msg.get("seen", msg.get("is_read", True)) else ""
+        lines.append(f"- UID {uid}: {subject} — {sender} — {date}{unread}")
+    if result.get("nextPageToken"):
+        lines.append(f"Next page token: {result.get('nextPageToken')}")
+    result["response"] = "\n".join(lines)
+    return result
+
+
+async def do_search_emails(content: str, owner: Optional[str] = None) -> Dict:
+    try:
+        args = _parse_tool_args(content)
+    except ValueError:
+        return {"error": "Invalid JSON arguments", "exit_code": 1}
+    account_id = await _resolve_email_account_id(args.get("account"), owner=owner)
+    body = {
+        "query": args.get("query") or "",
+        "name_or_email": args.get("name_or_email") or args.get("sender") or "",
+        "folders": args.get("folders") or [],
+        "scope": args.get("scope") or ("all_folders" if args.get("all_folders") else ""),
+        "max_results": args.get("max_results") or args.get("limit") or 20,
+        "start": args.get("start") or args.get("after") or "",
+        "end": args.get("end") or args.get("before") or "",
+        "page_token": args.get("page_token") or "",
+        "account_id": account_id,
+    }
+    result = await _email_api("POST", "/api/email/search", owner=owner, body=body)
+    if result.get("exit_code") == 1:
+        return result
+    emails = result.get("emails") or []
+    lines = [f"{len(emails)} email search result(s):"]
+    for msg in emails:
+        lines.append(
+            f"- UID {msg.get('uid')}: {msg.get('subject') or '(no subject)'} — "
+            f"{msg.get('from') or msg.get('from_address') or 'unknown'} — "
+            f"{msg.get('received') or ''} — {msg.get('folder') or ''}"
+        )
+        if msg.get("snippet"):
+            lines.append(f"  {str(msg.get('snippet'))[:240]}")
+    if result.get("nextPageToken"):
+        lines.append(f"Next page token: {result.get('nextPageToken')}")
+    result["response"] = "\n".join(lines)
+    return result
+
+
+async def do_list_email_folders(content: str = "", owner: Optional[str] = None) -> Dict:
+    try:
+        args = _parse_tool_args(content) if content and content.strip() else {}
+    except ValueError:
+        return {"error": "Invalid JSON arguments", "exit_code": 1}
+    account_id = await _resolve_email_account_id(args.get("account"), owner=owner)
+    params = {}
+    if account_id:
+        params["account_id"] = account_id
+    result = await _email_api("GET", "/api/email/folders", owner=owner, params=params)
+    if result.get("exit_code") == 1:
+        return result
+    folders = result.get("folders") or []
+    result["response"] = "Email folders:\n" + "\n".join(f"- {f}" for f in folders)
+    return result
+
+
+async def do_read_email(content: str, owner: Optional[str] = None) -> Dict:
+    try:
+        args = _parse_tool_args(content)
+    except ValueError:
+        return {"error": "Invalid JSON arguments", "exit_code": 1}
+    uid = str(args.get("uid") or "").strip()
+    if not uid:
+        return {"error": "uid is required", "exit_code": 1}
+    account_id = await _resolve_email_account_id(args.get("account"), owner=owner)
+    params = {"folder": args.get("folder") or "INBOX", "mark_seen": bool(args.get("mark_seen", False))}
+    if account_id:
+        params["account_id"] = account_id
+    result = await _email_api("GET", f"/api/email/read/{uid}", owner=owner, params=params)
+    if result.get("exit_code") == 1:
+        return result
+    body = result.get("body") or result.get("text") or result.get("body_text") or result.get("body_html") or ""
+    result["response"] = (
+        f"Subject: {result.get('subject') or '(no subject)'}\n"
+        f"From: {result.get('from') or result.get('from_address') or ''}\n"
+        f"Date: {result.get('date') or ''}\n"
+        f"UID: {uid}\n\n{body[:6000]}"
+    )
+    return result
+
+
+async def do_send_email(content: str, owner: Optional[str] = None) -> Dict:
+    try:
+        args = _parse_tool_args(content)
+    except ValueError:
+        return {"error": "Invalid JSON arguments", "exit_code": 1}
+    account_id = await _resolve_email_account_id(args.get("account"), owner=owner)
+    body = {
+        "to": args.get("to") or "",
+        "cc": args.get("cc") or None,
+        "bcc": args.get("bcc") or None,
+        "subject": args.get("subject") or "",
+        "body": args.get("body") or "",
+        "body_html": args.get("body_html") or None,
+        "in_reply_to": args.get("in_reply_to") or None,
+        "references": args.get("references") or None,
+        "account_id": account_id,
+        "wait_for_delivery": True,
+    }
+    if not body["to"] or not body["subject"] or not body["body"]:
+        return {"error": "to, subject, and body are required", "exit_code": 1}
+    result = await _email_api("POST", "/api/email/send", owner=owner, body=body)
+    if result.get("exit_code") == 1:
+        return result
+    result["response"] = result.get("message") or f"Email sent to {body['to']}"
+    return result
+
+
+async def do_reply_to_email(content: str, owner: Optional[str] = None) -> Dict:
+    try:
+        args = _parse_tool_args(content)
+    except ValueError:
+        return {"error": "Invalid JSON arguments", "exit_code": 1}
+    uid = str(args.get("uid") or "").strip()
+    reply_body = args.get("body") or ""
+    if not uid or not reply_body:
+        return {"error": "uid and body are required", "exit_code": 1}
+    read = await do_read_email(json.dumps({
+        "uid": uid,
+        "folder": args.get("folder") or "INBOX",
+        "account": args.get("account"),
+        "mark_seen": False,
+    }), owner=owner)
+    if read.get("exit_code") == 1:
+        return read
+    to_addr = read.get("from_address") or read.get("from") or ""
+    subject = read.get("subject") or ""
+    if subject and not subject.lower().startswith("re:"):
+        subject = "Re: " + subject
+    result = await do_send_email(json.dumps({
+        "to": to_addr,
+        "subject": subject or "Re:",
+        "body": reply_body,
+        "account": args.get("account"),
+        "in_reply_to": read.get("message_id") or read.get("in_reply_to"),
+        "references": read.get("references") or read.get("message_id"),
+    }), owner=owner)
+    if result.get("exit_code") != 1:
+        await _email_api("POST", f"/api/email/mark-answered/{uid}", owner=owner, params={
+            "folder": args.get("folder") or "INBOX",
+            **({"account_id": await _resolve_email_account_id(args.get("account"), owner=owner)} if args.get("account") else {}),
+        })
+    return result
+
+
+async def do_archive_email(content: str, owner: Optional[str] = None) -> Dict:
+    try:
+        args = _parse_tool_args(content)
+    except ValueError:
+        return {"error": "Invalid JSON arguments", "exit_code": 1}
+    uid = str(args.get("uid") or "").strip()
+    if not uid:
+        return {"error": "uid is required", "exit_code": 1}
+    account_id = await _resolve_email_account_id(args.get("account"), owner=owner)
+    params = {"folder": args.get("folder") or "INBOX"}
+    if account_id:
+        params["account_id"] = account_id
+    result = await _email_api("POST", f"/api/email/archive/{uid}", owner=owner, params=params)
+    result.setdefault("response", f"Archived email {uid}")
+    return result
+
+
+async def do_delete_email(content: str, owner: Optional[str] = None) -> Dict:
+    try:
+        args = _parse_tool_args(content)
+    except ValueError:
+        return {"error": "Invalid JSON arguments", "exit_code": 1}
+    uid = str(args.get("uid") or "").strip()
+    if not uid:
+        return {"error": "uid is required", "exit_code": 1}
+    account_id = await _resolve_email_account_id(args.get("account"), owner=owner)
+    params = {"folder": args.get("folder") or "INBOX"}
+    if account_id:
+        params["account_id"] = account_id
+    path = f"/api/email/delete-permanent/{uid}" if args.get("permanent") else f"/api/email/delete/{uid}"
+    result = await _email_api("DELETE", path, owner=owner, params=params)
+    result.setdefault("response", f"Deleted email {uid}")
+    return result
+
+
+async def do_mark_email_read(content: str, owner: Optional[str] = None) -> Dict:
+    try:
+        args = _parse_tool_args(content)
+    except ValueError:
+        return {"error": "Invalid JSON arguments", "exit_code": 1}
+    uid = str(args.get("uid") or "").strip()
+    if not uid:
+        return {"error": "uid is required", "exit_code": 1}
+    account_id = await _resolve_email_account_id(args.get("account"), owner=owner)
+    params = {"folder": args.get("folder") or "INBOX"}
+    if account_id:
+        params["account_id"] = account_id
+    read = bool(args.get("read", True))
+    path = f"/api/email/mark-read/{uid}" if read else f"/api/email/mark-unread/{uid}"
+    result = await _email_api("POST", path, owner=owner, params=params)
+    result.setdefault("response", f"Marked email {uid} {'read' if read else 'unread'}")
+    return result
+
+
+async def do_bulk_email(content: str, owner: Optional[str] = None) -> Dict:
+    try:
+        args = _parse_tool_args(content)
+    except ValueError:
+        return {"error": "Invalid JSON arguments", "exit_code": 1}
+    action = (args.get("action") or "").strip().lower()
+    folder = args.get("folder") or "INBOX"
+    account = args.get("account")
+    uids = [str(uid) for uid in (args.get("uids") or []) if str(uid).strip()]
+    if args.get("all_unread") and not uids:
+        listed = await do_list_emails(json.dumps({"folder": folder, "account": account, "unread_only": True, "max_results": 50}), owner=owner)
+        if listed.get("exit_code") == 1:
+            return listed
+        uids = [str(m.get("uid")) for m in (listed.get("emails") or []) if m.get("uid")]
+    if not action or not uids:
+        return {"error": "action and uids are required", "exit_code": 1}
+    results = []
+    for uid in uids:
+        payload = json.dumps({"uid": uid, "folder": folder, "account": account, "permanent": bool(args.get("permanent"))})
+        if action == "archive":
+            results.append(await do_archive_email(payload, owner=owner))
+        elif action == "delete":
+            results.append(await do_delete_email(payload, owner=owner))
+        elif action == "mark_read":
+            results.append(await do_mark_email_read(json.dumps({"uid": uid, "folder": folder, "account": account, "read": True}), owner=owner))
+        elif action == "mark_unread":
+            results.append(await do_mark_email_read(json.dumps({"uid": uid, "folder": folder, "account": account, "read": False}), owner=owner))
+        elif action == "junk":
+            account_id = await _resolve_email_account_id(account, owner=owner)
+            params = {"folder": folder, "dest": "junkemail"}
+            if account_id:
+                params["account_id"] = account_id
+            results.append(await _email_api("POST", f"/api/email/move/{uid}", owner=owner, params=params))
+        else:
+            return {"error": f"Unknown bulk action: {action}", "exit_code": 1}
+    failures = [r for r in results if r.get("exit_code") == 1 or r.get("success") is False]
+    return {
+        "response": f"{action} applied to {len(results) - len(failures)}/{len(results)} email(s).",
+        "results": results,
+        "exit_code": 1 if failures else 0,
+    }
+
+
 async def _cookbook_servers() -> Dict[str, Any]:
     """Return the cookbook's configured servers + the currently-selected
     default host. Shape: {default_host, hosts: [{host, platform, env, envPath}]}.

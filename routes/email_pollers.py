@@ -30,6 +30,7 @@ from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
 from src.llm_core import llm_call_async
+from src import microsoft_graph_mail as graph_mail
 
 from routes.email_helpers import (
     _strip_think, _extract_reply, _apply_email_style_mechanics, _load_settings, _save_settings, _get_email_config,
@@ -147,7 +148,7 @@ async def _auto_summarize_pass(days_back: int = 1, account_id: str | None = None
                     .order_by(_EA.is_default.desc(), _EA.created_at.asc())
                     .all()
                 )
-                ids = [r.id for r in rows]
+                ids = [r.id for r in rows if not graph_mail.is_graph_account(r)]
                 names = {r.id: r.name for r in rows}
             finally:
                 db.close()
@@ -1008,6 +1009,24 @@ def _scheduled_poll_once() -> dict:
                 odysseus_kind = r[10] if len(r) > 10 else "scheduled"
                 row_owner = (r[11] if len(r) > 11 else "") or _owner_for_email_account(row_account_id)
                 cfg = _get_email_config(row_account_id, owner=row_owner)
+                if graph_mail.is_graph_account(cfg):
+                    if attachments:
+                        raise RuntimeError("Scheduled Microsoft Graph sends do not support attachments yet")
+                    graph_mail.send_message(
+                        cfg.get("account_id") or row_account_id,
+                        r[1] or "",
+                        r[2] or "",
+                        r[3] or "",
+                        r[4] or "",
+                        r[5] or "",
+                    )
+                    conn2 = sqlite3.connect(SCHEDULED_DB)
+                    conn2.execute("UPDATE scheduled_emails SET status='sent' WHERE id=?", (sid,))
+                    conn2.commit()
+                    conn2.close()
+                    logger.info(f"Sent scheduled Microsoft Graph email {sid}")
+                    sent.append(sid)
+                    continue
                 has_atts = bool(attachments)
                 if has_atts:
                     outer = MIMEMultipart("mixed")

@@ -50,7 +50,13 @@ function Find-GitBash {
     return $null
 }
 
-# 1. Locate a Python interpreter (3.11+ required)
+# 1. Reuse the virtualenv if it already exists; otherwise locate Python 3.11+.
+$venvPy = Join-Path $PSScriptRoot "venv\Scripts\python.exe"
+
+if (Test-Path $venvPy) {
+    Write-Step "Using existing virtual environment"
+    Write-Host $venvPy
+} else {
 Write-Step "Checking for Python"
 function Get-PythonVersionText($launcher, $launcherArgs) {
     try {
@@ -98,9 +104,9 @@ if (-not $pyExe) {
 }
 $pythonLabel = ("Using Python {0}: {1} {2}" -f $pyVersion, $pyExe, ($pyArgs -join ' ')).TrimEnd()
 Write-Host $pythonLabel
+}
 
 # 2. Create the virtualenv if missing
-$venvPy = Join-Path $PSScriptRoot "venv\Scripts\python.exe"
 if (-not (Test-Path $venvPy)) {
     Write-Step "Creating virtual environment (venv)"
     & $pyExe @pyArgs -m venv venv

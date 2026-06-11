@@ -65,6 +65,7 @@ TOOL_TAGS = {"bash", "python", "web_search", "web_fetch", "read_file", "write_fi
              "manage_tokens", "manage_documents", "manage_settings",
              "manage_notes", "manage_calendar",
              "resolve_contact", "manage_contact", "list_email_accounts", "send_email", "list_emails",
+             "search_emails", "list_email_folders",
              "read_email", "reply_to_email", "bulk_email", "archive_email",
              "delete_email", "mark_email_read",
              # Cookbook tools (LLM serving + downloads). Without these
